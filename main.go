@@ -57,24 +57,53 @@ func blockLabel(id blockID) string {
 	}
 }
 
+type dnsProfile struct {
+	Name    string   `json:"name"`
+	Servers []string `json:"servers"`
+}
+
+type ufwProfile struct {
+	Name        string `json:"name"`
+	Incoming    string `json:"incoming"`
+	Outgoing    string `json:"outgoing"`
+	Description string `json:"description"`
+}
+
+type tuiConfig struct {
+	EnabledBlocks map[blockID]bool `json:"enabled_blocks"`
+	DNSProfiles   []dnsProfile     `json:"dns_profiles"`
+	UFWProfiles   []ufwProfile     `json:"ufw_profiles"`
+}
+
 type actionDef struct {
 	id          string
 	title       string
 	description string
 	danger      bool
-	run         func() (string, error)
+	run         func(*model) (string, error)
 }
 
-type categoryDef struct {
+type menuCategory struct {
 	id      string
 	label   string
-	block   blockID
 	actions []actionDef
 }
 
-type tuiConfig struct {
-	EnabledBlocks map[blockID]bool `json:"enabled_blocks"`
-}
+type formKind string
+
+const (
+	formNone formKind = ""
+	formDNS  formKind = "dns"
+	formUFW  formKind = "ufw"
+)
+
+type profileActionKind string
+
+const (
+	profActNone profileActionKind = ""
+	profActDNS  profileActionKind = "dns"
+	profActUFW  profileActionKind = "ufw"
+)
 
 type tickMsg time.Time
 
@@ -96,20 +125,35 @@ type memMetrics struct {
 type model struct {
 	width           int
 	height          int
-	categories      []categoryDef
-	catIdx          int
-	actIdx          int
+	menus           []menuCategory
+	menuOpen        bool
+	menuCatIdx      int
+	menuItemIdx     int
 	settingsMode    bool
 	setIdx          int
 	confirmDanger   bool
 	pendingAction   *actionDef
+	formKind        formKind
+	formFieldIdx    int
+	formName        string
+	formValue       string
+	formError       string
+	profListKind    profileActionKind
+	profListIdx     int
+	profMenuOpen    bool
+	profMenuIdx     int
+	editProfKind    profileActionKind
+	editProfIdx     int
 	cfg             tuiConfig
 	cfgPath         string
 	liveWidgetText  string
 	lastActionTitle string
 	lastActionOut   string
-	resultScroll    int
-	statusMsg       string
+	leftScroll      int
+	rightScroll     int
+	promptMsg       string
+	cursorBlink     bool
+	hiddenToShell   bool
 }
 
 func configFilePath() string {
@@ -118,6 +162,27 @@ func configFilePath() string {
 		return "action-mc-tui.json"
 	}
 	return filepath.Join(home, ".config", "action-mc", "tui.json")
+}
+
+func defaultDNSProfiles() []dnsProfile {
+	return []dnsProfile{
+		{Name: "Proton VPN", Servers: []string{"1.1.1.1"}},
+		{Name: "Quad9", Servers: []string{"9.9.9.9", "149.112.112.112"}},
+		{Name: "Cloudflare", Servers: []string{"1.1.1.1", "1.0.0.1"}},
+		{Name: "AdGuard DNS", Servers: []string{"94.140.14.14", "94.140.15.15"}},
+		{Name: "Mullvad DNS", Servers: []string{"194.242.2.2"}},
+		{Name: "Control D", Servers: []string{"76.76.2.0", "76.76.10.0"}},
+		{Name: "Google DNS", Servers: []string{"8.8.8.8", "8.8.4.4"}},
+		{Name: "OpenDNS", Servers: []string{"208.67.222.222", "208.67.220.220"}},
+	}
+}
+
+func defaultUFWProfiles() []ufwProfile {
+	return []ufwProfile{
+		{Name: "Dom", Incoming: "deny", Outgoing: "allow", Description: "Blokuj przychodzące, zezwalaj na wychodzące"},
+		{Name: "Publiczny", Incoming: "deny", Outgoing: "deny", Description: "Blokuj ruch przychodzący i wychodzący"},
+		{Name: "Serwer SSH", Incoming: "limit", Outgoing: "allow", Description: "Limit SSH + ruch wychodzący"},
+	}
 }
 
 func loadConfig(path string) tuiConfig {
@@ -131,17 +196,27 @@ func loadConfig(path string) tuiConfig {
 			blockNet:      true,
 			blockSecurity: true,
 		},
+		DNSProfiles: defaultDNSProfiles(),
+		UFWProfiles: defaultUFWProfiles(),
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return cfg
 	}
 	var loaded tuiConfig
-	if json.Unmarshal(data, &loaded) == nil && len(loaded.EnabledBlocks) > 0 {
-		for _, b := range allBlocksOrder {
-			if val, ok := loaded.EnabledBlocks[b]; ok {
-				cfg.EnabledBlocks[b] = val
+	if json.Unmarshal(data, &loaded) == nil {
+		if len(loaded.EnabledBlocks) > 0 {
+			for _, b := range allBlocksOrder {
+				if val, ok := loaded.EnabledBlocks[b]; ok {
+					cfg.EnabledBlocks[b] = val
+				}
 			}
+		}
+		if len(loaded.DNSProfiles) > 0 {
+			cfg.DNSProfiles = loaded.DNSProfiles
+		}
+		if len(loaded.UFWProfiles) > 0 {
+			cfg.UFWProfiles = loaded.UFWProfiles
 		}
 	}
 	return cfg
@@ -398,142 +473,194 @@ func buildLiveWidgetText(cfg tuiConfig, barWidth int) string {
 	}
 
 	if len(sections) == 0 {
-		return colorizeLabel("Wszystkie bloki ukryte. Wciśnij [s], aby włączyć.", lipgloss.Color("3"), false)
+		return colorizeLabel("Wszystkie bloki ukryte. Wciśnij [F9 / m] -> Opcje, aby włączyć.", lipgloss.Color("3"), false)
 	}
 	return strings.Join(sections, "\n")
 }
 
-func buildCategories() []categoryDef {
-	return []categoryDef{
+func applyDNSProfile(p dnsProfile) (string, error) {
+	if len(p.Servers) == 0 {
+		return "", fmt.Errorf("brak serwerów DNS w profilu %s", p.Name)
+	}
+	dnsList := strings.Join(p.Servers, " ")
+	cmd := fmt.Sprintf(
+		`pkexec sh -c 'for i in $(ip -o link show | awk -F": " "{print \$2}" | cut -d@ -f1 | grep -v ^lo$); do resolvectl dns "$i" %s 2>/dev/null || true; done; resolvectl flush-caches 2>/dev/null || true; resolvectl status | head -n 30'`,
+		dnsList,
+	)
+	return execShell(cmd, 20)
+}
+
+func applyUFWProfile(p ufwProfile) (string, error) {
+	inc := strings.TrimSpace(p.Incoming)
+	out := strings.TrimSpace(p.Outgoing)
+	if inc == "" {
+		inc = "deny"
+	}
+	if out == "" {
+		out = "allow"
+	}
+	cmd := fmt.Sprintf(
+		"pkexec sh -c 'ufw default %s incoming && ufw default %s outgoing && ufw reload && ufw status'",
+		inc, out,
+	)
+	return execShell(cmd, 20)
+}
+
+func buildMenus(cfg tuiConfig) []menuCategory {
+	var sysActions = []actionDef{
 		{
-			id:    "system",
-			label: "System",
-			block: blockSystem,
-			actions: []actionDef{
-				{
-					id: "sys_info", title: "Informacje o systemie", description: "Host, jądro, dystrybucja, uptime",
-					run: func() (string, error) {
-						return execShell("hostnamectl 2>/dev/null || uname -a; echo '---'; uptime", 5)
-					},
-				},
-				{
-					id: "cpu_snap", title: "Szczegóły CPU", description: "Model, rdzenie, taktowanie",
-					run: func() (string, error) {
-						return execShell(`lscpu | grep -E 'Model name|CPU\(s\)|MHz' || head -n 25 /proc/cpuinfo`, 5)
-					},
-				},
-				{
-					id: "mem_snap", title: "Szczegóły RAM / SWAP", description: "free -h oraz aktywne swapy",
-					run: func() (string, error) {
-						return execShell("free -h; echo '---'; cat /proc/swaps", 5)
-					},
-				},
-				{
-					id: "flush_swap", title: "Zwolnij SWAP", description: "pkexec swapoff -a && swapon -a", danger: true,
-					run: func() (string, error) {
-						return execShell("pkexec sh -c 'swapoff -a && swapon -a'", 30)
-					},
-				},
-				{
-					id: "top_procs", title: "Top procesy (CPU/RAM)", description: "Najbardziej obciążające procesy",
-					run: func() (string, error) {
-						return execShell("ps -eo pid,ppid,pcpu,pmem,comm --sort=-pcpu | head -n 18", 5)
-					},
-				},
-				{
-					id: "disk_scan", title: "Podgląd czyszczenia", description: "Rozmiar cache, logów i kosza (bez usuwania)",
-					run: func() (string, error) {
-						return execShell("du -sh /var/cache/apt/archives ~/.cache ~/.local/share/Trash/files 2>/dev/null || true", 10)
-					},
-				},
+			id: "sys_info", title: "Informacje o systemie", description: "Host, jądro, uptime + zalogowani użytkownicy (who)",
+			run: func(_ *model) (string, error) {
+				cmd := `hostnamectl 2>/dev/null || uname -a
+echo "---"
+uptime
+echo "=== Zalogowani użytkownicy (who) ==="
+who -a 2>/dev/null || who`
+				return execShell(cmd, 5)
 			},
 		},
 		{
-			id:    "net",
-			label: "Sieć",
-			block: blockNet,
-			actions: []actionDef{
-				{
-					id: "net_status", title: "Status sieci i interfejsów", description: "Adresy IP, trasy, połączenia NM",
-					run: func() (string, error) {
-						return execShell("ip -br addr; echo '---'; nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null || true", 5)
-					},
-				},
-				{
-					id: "ufw_status", title: "Status zapory UFW", description: "ufw status verbose (z fallbackiem pkexec)",
-					run: func() (string, error) {
-						out, err := execShell("ufw status verbose", 5)
-						if err != nil || strings.Contains(out, "uprawnień") || strings.Contains(out, "permission") || out == "" {
-							return execShell("pkexec ufw status verbose", 15)
-						}
-						return out, nil
-					},
-				},
-				{
-					id: "ufw_dom", title: "Profil UFW: Dom", description: "deny incoming, allow outgoing, reload", danger: true,
-					run: func() (string, error) {
-						return execShell("pkexec sh -c 'ufw default deny incoming && ufw default allow outgoing && ufw reload'", 20)
-					},
-				},
-				{
-					id: "ufw_public", title: "Profil UFW: Publiczny", description: "deny incoming, deny outgoing, reload", danger: true,
-					run: func() (string, error) {
-						return execShell("pkexec sh -c 'ufw default deny incoming && ufw default deny outgoing && ufw reload'", 20)
-					},
-				},
-				{
-					id: "ks_enable", title: "Kill switch: Włącz", description: "~/ufw-killswitchv10.sh enable", danger: true,
-					run: func() (string, error) {
-						return execShell("pkexec bash ~/ufw-killswitchv10.sh enable", 20)
-					},
-				},
-				{
-					id: "ks_disable", title: "Kill switch: Wyłącz", description: "~/ufw-killswitchv10.sh disable", danger: true,
-					run: func() (string, error) {
-						return execShell("pkexec bash ~/ufw-killswitchv10.sh disable", 20)
-					},
-				},
-				{
-					id: "ks_test", title: "Kill switch: Test wycieków", description: "~/ufw-killswitchv10.sh test",
-					run: func() (string, error) {
-						return execShell("bash ~/ufw-killswitchv10.sh test", 20)
-					},
-				},
-				{
-					id: "dns_quad9", title: "DNS: Quad9 (9.9.9.9)", description: "resolvectl dns na aktywnych interfejsach", danger: true,
-					run: func() (string, error) {
-						return execShell(`pkexec sh -c 'for i in $(ip -o link show | awk -F": " "{print \$2}" | cut -d@ -f1 | grep -v ^lo$); do resolvectl dns "$i" 9.9.9.9 149.112.112.112 2>/dev/null || true; done; resolvectl status | head -n 30'`, 15)
-					},
-				},
-				{
-					id: "dns_cf", title: "DNS: Cloudflare (1.1.1.1)", description: "resolvectl dns na aktywnych interfejsach", danger: true,
-					run: func() (string, error) {
-						return execShell(`pkexec sh -c 'for i in $(ip -o link show | awk -F": " "{print \$2}" | cut -d@ -f1 | grep -v ^lo$); do resolvectl dns "$i" 1.1.1.1 1.0.0.1 2>/dev/null || true; done; resolvectl status | head -n 30'`, 15)
-					},
-				},
-				{
-					id: "restart_dns", title: "Restart DNS", description: "pkexec systemctl restart systemd-resolved && resolvectl flush-caches", danger: true,
-					run: func() (string, error) {
-						return execShell("pkexec sh -c 'systemctl restart systemd-resolved && resolvectl flush-caches && resolvectl status | head -n 25'", 20)
-					},
-				},
-				{
-					id: "restart_nm", title: "Restartuj NetworkManager", description: "pkexec systemctl restart NetworkManager", danger: true,
-					run: func() (string, error) {
-						return execShell("pkexec systemctl restart NetworkManager", 20)
-					},
-				},
+			id: "logged_users", title: "Zalogowani użytkownicy (who)", description: "Szczegółowa lista zalogowanych użytkowników (who -u)",
+			run: func(_ *model) (string, error) {
+				return execShell("who -u; echo '---'; who", 5)
 			},
 		},
 		{
-			id:    "security",
-			label: "Bezpieczeństwo",
-			block: blockSecurity,
-			actions: []actionDef{
-				{
-					id: "sec_summary", title: "Pełny podgląd bezpieczeństwa", description: "Aktualizacje, UFW, porty, reboot, Lynis, ClamAV",
-					run: func() (string, error) {
-						cmd := `
+			id: "cpu_snap", title: "Szczegóły CPU", description: "Model, rdzenie, taktowanie",
+			run: func(_ *model) (string, error) {
+				return execShell(`lscpu | grep -E 'Model name|CPU\(s\)|MHz' || head -n 25 /proc/cpuinfo`, 5)
+			},
+		},
+		{
+			id: "mem_snap", title: "Szczegóły RAM / SWAP", description: "free -h oraz aktywne swapy",
+			run: func(_ *model) (string, error) {
+				return execShell("free -h; echo '---'; cat /proc/swaps", 5)
+			},
+		},
+		{
+			id: "flush_swap", title: "Zwolnij SWAP", description: "pkexec swapoff -a && swapon -a", danger: true,
+			run: func(_ *model) (string, error) {
+				return execShell("pkexec sh -c 'swapoff -a && swapon -a'", 30)
+			},
+		},
+		{
+			id: "top_procs", title: "Top procesy (CPU/RAM)", description: "Najbardziej obciążające procesy",
+			run: func(_ *model) (string, error) {
+				return execShell("ps -eo pid,ppid,pcpu,pmem,comm --sort=-pcpu | head -n 18", 5)
+			},
+		},
+		{
+			id: "disk_scan", title: "Podgląd czyszczenia", description: "Rozmiar cache, logów i kosza (bez usuwania)",
+			run: func(_ *model) (string, error) {
+				return execShell("du -sh /var/cache/apt/archives ~/.cache ~/.local/share/Trash/files 2>/dev/null || true", 10)
+			},
+		},
+	}
+
+	var netActions = []actionDef{
+		{
+			id: "net_status", title: "Status sieci i interfejsów", description: "Adresy IP, trasy, połączenia NM",
+			run: func(_ *model) (string, error) {
+				return execShell("ip -br addr; echo '---'; nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null || true", 5)
+			},
+		},
+		{
+			id: "ufw_status", title: "Status zapory UFW", description: "ufw status verbose (z fallbackiem pkexec)",
+			run: func(_ *model) (string, error) {
+				out, err := execShell("ufw status verbose", 5)
+				if err != nil || strings.Contains(out, "uprawnień") || strings.Contains(out, "permission") || out == "" {
+					return execShell("pkexec ufw status verbose", 15)
+				}
+				return out, nil
+			},
+		},
+		{
+			id: "open_ufw_profiles", title: "Profile UFW ▸", description: "Lista profili w popup: uruchom, zmień, skasuj",
+			run: func(m *model) (string, error) {
+				m.profListKind = profActUFW
+				m.profListIdx = 0
+				m.profMenuOpen = false
+				m.profMenuIdx = 0
+				m.promptMsg = "Profile UFW: [↑/↓] wybierz, [Enter] opcje (uruchom/zmień/skasuj), [Esc] zamknij"
+				return "Otwarto listę profili UFW.", nil
+			},
+		},
+		{
+			id: "add_ufw_profile", title: "+ Dodaj profil UFW", description: "Formularz w lewym oknie: nazwa + polityka in/out",
+			run: func(m *model) (string, error) {
+				m.editProfKind = profActNone
+				m.editProfIdx = 0
+				m.formKind = formUFW
+				m.formFieldIdx = 0
+				m.formName = ""
+				m.formValue = "deny/allow"
+				m.formError = ""
+				m.promptMsg = "Nowy profil UFW: wpisz nazwę i politykę in/out, [Enter] zapisz, [Esc] anuluj"
+				return "Formularz nowego profilu UFW otwarty w lewym oknie.", nil
+			},
+		},
+		{
+			id: "ks_enable", title: "Kill switch: Włącz (WireGuard)", description: "Wbudowany killswitch (killswitch.go)", danger: true,
+			run: func(_ *model) (string, error) {
+				return ksEnable()
+			},
+		},
+		{
+			id: "ks_disable", title: "Kill switch: Wyłącz (domyślny ruch)", description: "Wbudowany killswitch (killswitch.go)", danger: true,
+			run: func(_ *model) (string, error) {
+				return ksDisable()
+			},
+		},
+		{
+			id: "ks_test", title: "Kill switch: Testuj wycieki (IPv4/IPv6)", description: "Wbudowany test wycieków (killswitch.go)", danger: true,
+			run: func(_ *model) (string, error) {
+				return ksTestLeaks()
+			},
+		},
+		{
+			id: "open_dns_profiles", title: "Profile DNS ▸", description: "Lista profili w popup: uruchom, zmień, skasuj",
+			run: func(m *model) (string, error) {
+				m.profListKind = profActDNS
+				m.profListIdx = 0
+				m.profMenuOpen = false
+				m.profMenuIdx = 0
+				m.promptMsg = "Profile DNS: [↑/↓] wybierz, [Enter] opcje (uruchom/zmień/skasuj), [Esc] zamknij"
+				return "Otwarto listę profili DNS.", nil
+			},
+		},
+		{
+			id: "add_dns_profile", title: "+ Dodaj profil DNS", description: "Formularz w lewym oknie: nazwa + IP serwerów DNS",
+			run: func(m *model) (string, error) {
+				m.editProfKind = profActNone
+				m.editProfIdx = 0
+				m.formKind = formDNS
+				m.formFieldIdx = 0
+				m.formName = ""
+				m.formValue = ""
+				m.formError = ""
+				m.promptMsg = "Nowy profil DNS: wpisz nazwę i adresy IP DNS, [Enter] zapisz, [Esc] anuluj"
+				return "Formularz nowego profilu DNS otwarty w lewym oknie.", nil
+			},
+		},
+		{
+			id: "restart_dns", title: "Restart DNS", description: "pkexec systemctl restart systemd-resolved && resolvectl flush-caches", danger: true,
+			run: func(_ *model) (string, error) {
+				return execShell("pkexec sh -c 'systemctl restart systemd-resolved && resolvectl flush-caches && resolvectl status | head -n 25'", 20)
+			},
+		},
+		{
+			id: "restart_nm", title: "Restartuj NetworkManager", description: "pkexec systemctl restart NetworkManager", danger: true,
+			run: func(_ *model) (string, error) {
+				return execShell("pkexec systemctl restart NetworkManager", 20)
+			},
+		},
+	}
+
+	var secActions = []actionDef{
+		{
+			id: "sec_summary", title: "Pełny podgląd bezpieczeństwa", description: "Aktualizacje, UFW, porty, reboot, Lynis, ClamAV",
+			run: func(_ *model) (string, error) {
+				cmd := `
 echo "=== Reboot ==="
 test -f /var/run/reboot-required && echo "WYMAGANY" || echo "NIE"
 echo "=== UFW ==="
@@ -543,64 +670,72 @@ ss -tulnp 2>/dev/null || ss -tuln 2>/dev/null || true
 echo "=== ClamAV ==="
 sigtool --info /var/lib/clamav/daily.cvd /var/lib/clamav/daily.cld 2>/dev/null | head -n 8 || echo "brak baz CVD/CLD"
 `
-						return execShell(cmd, 10)
-					},
-				},
-				{
-					id: "check_updates", title: "Sprawdź dostępne aktualizacje", description: "apt-check / apt list --upgradable",
-					run: func() (string, error) {
-						return execShell("/usr/lib/update-notifier/apt-check 2>&1 || apt list --upgradable 2>/dev/null | head -n 30", 15)
-					},
-				},
-				{
-					id: "listening_ports", title: "Lista otwartych portów", description: "ss -tuan / ss -tulnp",
-					run: func() (string, error) {
-						return execShell("ss -tuan", 5)
-					},
-				},
-				{
-					id: "clamav_freshclam", title: "Aktualizuj bazy ClamAV", description: "pkexec freshclam", danger: true,
-					run: func() (string, error) {
-						return execShell("pkexec freshclam", 60)
-					},
-				},
-				{
-					id: "clamav_report", title: "Ostatni raport ClamAV", description: "Ostatnie wpisy z /var/log/clamav",
-					run: func() (string, error) {
-						return execShell("tail -n 30 /var/log/clamav/*.log 2>/dev/null || echo 'Brak logów ClamAV'", 5)
-					},
-				},
-				{
-					id: "lynis_audit", title: "Uruchom audyt Lynis", description: "pkexec lynis audit system --no-colors", danger: true,
-					run: func() (string, error) {
-						return execShell("pkexec lynis audit system --no-colors | tail -n 45", 90)
-					},
-				},
+				return execShell(cmd, 10)
+			},
+		},
+		{
+			id: "check_updates", title: "Sprawdź dostępne aktualizacje", description: "apt-check / apt list --upgradable",
+			run: func(_ *model) (string, error) {
+				return execShell("/usr/lib/update-notifier/apt-check 2>&1 || apt list --upgradable 2>/dev/null | head -n 30", 15)
+			},
+		},
+		{
+			id: "listening_ports", title: "Lista otwartych portów", description: "ss -tuan / ss -tulnp",
+			run: func(_ *model) (string, error) {
+				return execShell("ss -tuan", 5)
+			},
+		},
+		{
+			id: "clamav_freshclam", title: "Aktualizuj bazy ClamAV", description: "pkexec freshclam", danger: true,
+			run: func(_ *model) (string, error) {
+				return execShell("pkexec freshclam", 60)
+			},
+		},
+		{
+			id: "clamav_report", title: "Ostatni raport ClamAV", description: "Ostatnie wpisy z /var/log/clamav",
+			run: func(_ *model) (string, error) {
+				return execShell("tail -n 30 /var/log/clamav/*.log 2>/dev/null || echo 'Brak logów ClamAV'", 5)
+			},
+		},
+		{
+			id: "lynis_audit", title: "Uruchom audyt Lynis", description: "pkexec lynis audit system --no-colors", danger: true,
+			run: func(_ *model) (string, error) {
+				return execShell("pkexec lynis audit system --no-colors | tail -n 45", 90)
 			},
 		},
 	}
+
+	var optActions = []actionDef{
+		{
+			id: "toggle_blocks", title: "Bloki widżetu na żywo...", description: "Włącza lub ukrywa bloki w lewym oknie",
+			run: func(m *model) (string, error) {
+				m.settingsMode = true
+				m.promptMsg = "Bloki widżetu: [↑/↓] wybierz, [Spacja/Enter] przełącz, [Esc] zamknij"
+				return "Wybierz bloki widżetu na żywo w lewym oknie.", nil
+			},
+		},
+		{
+			id: "show_config", title: "Pokaż konfigurację (tui.json)", description: "Podgląd zapisanych profili DNS i UFW",
+			run: func(m *model) (string, error) {
+				data, err := os.ReadFile(m.cfgPath)
+				if err != nil {
+					return fmt.Sprintf("Ścieżka: %s\nBrak pliku lub błąd odczytu: %v", m.cfgPath, err), nil
+				}
+				return fmt.Sprintf("Ścieżka: %s\n\n%s", m.cfgPath, string(data)), nil
+			},
+		},
+	}
+
+	return []menuCategory{
+		{id: "system", label: "System", actions: sysActions},
+		{id: "net", label: "Sieć", actions: netActions},
+		{id: "security", label: "Bezpieczeństwo", actions: secActions},
+		{id: "options", label: "Opcje", actions: optActions},
+	}
 }
 
-func computeLeftWidth(termWidth int) int {
-	w := termWidth
-	if w < 60 {
-		w = 80
-	}
-	lw := w * 42 / 100
-	if lw < 36 {
-		lw = 36
-	}
-	if lw > w-34 {
-		lw = w - 34
-	}
-	if lw < 28 {
-		lw = 28
-	}
-	return lw
-}
-
-func computeBarWidth(leftWidth int) int {
-	barW := leftWidth - 24
+func computeBarWidth(paneWidth int) int {
+	barW := paneWidth - 24
 	if barW < 8 {
 		barW = 8
 	}
@@ -613,21 +748,23 @@ func computeBarWidth(leftWidth int) int {
 func initialModel() model {
 	cfgPath := configFilePath()
 	cfg := loadConfig(cfgPath)
-	cats := buildCategories()
-	lw := computeLeftWidth(120)
+	menus := buildMenus(cfg)
+	paneW := 56
 	return model{
 		width:           120,
 		height:          32,
-		categories:      cats,
-		catIdx:          0,
-		actIdx:          0,
+		menus:           menus,
+		menuOpen:        false,
+		menuCatIdx:      0,
+		menuItemIdx:     0,
 		setIdx:          0,
 		cfg:             cfg,
 		cfgPath:         cfgPath,
-		liveWidgetText:  buildLiveWidgetText(cfg, computeBarWidth(lw)),
+		liveWidgetText:  buildLiveWidgetText(cfg, computeBarWidth(paneW)),
 		lastActionTitle: "Brak wykonanej akcji",
-		lastActionOut:   "Wybierz kategorię [Tab / ← / →], wybierz akcję [↑ / ↓] i naciśnij [Enter].\nKlawisz [s] przełącza bloki widżetu na żywo (pod menu).\nKlawisze [PgUp / PgDn] przewijają panel wyników ze stałym rozmiarem i bocznym paskiem przewijania.",
-		statusMsg:       "Gotowy",
+		lastActionOut:   "Masz dwa duże okna robocze poniżej górnego paska menu.\nNaciśnij [F9] lub [m], aby otworzyć rozwijane menu jak w Midnight Commanderze.\n[← / →] zmienia zakładkę menu, [↑ / ↓] wybiera pozycję, [Enter] uruchamia.",
+		promptMsg:       "Gotowy ([F9 / m] = menu)",
+		cursorBlink:     true,
 	}
 }
 
@@ -641,9 +778,9 @@ func tickCmd() tea.Cmd {
 	})
 }
 
-func runActionAsync(act actionDef) tea.Cmd {
+func runActionAsync(act actionDef, mCopy model) tea.Cmd {
 	return func() tea.Msg {
-		out, err := act.run()
+		out, err := act.run(&mCopy)
 		return actionDoneMsg{
 			title:  act.title,
 			output: out,
@@ -700,7 +837,6 @@ func renderViewportWithScrollbar(text string, offset int, visibleRows int, textC
 	}
 	slice := allLines[offset:end]
 
-	// Oblicz pozycję i długość suwaka paska przewijania
 	hasOverflow := total > visibleRows
 	thumbSize := visibleRows
 	thumbPos := 0
@@ -724,7 +860,6 @@ func renderViewportWithScrollbar(text string, offset int, visibleRows int, textC
 		if r < len(slice) {
 			lineText = slice[r]
 		}
-		// Dopełnienie lub przycięcie wiersza do stałej szerokości
 		runes := []rune(lineText)
 		if len(runes) > textCols {
 			runes = runes[:textCols]
@@ -747,34 +882,359 @@ func renderViewportWithScrollbar(text string, offset int, visibleRows int, textC
 	return strings.Join(rows, "\n")
 }
 
+func (m *model) currentFieldPtr() *string {
+	if m.formFieldIdx == 0 {
+		return &m.formName
+	}
+	return &m.formValue
+}
+
+func (m *model) submitForm() {
+	name := strings.TrimSpace(m.formName)
+	val := strings.TrimSpace(m.formValue)
+	if name == "" {
+		m.formError = "Podaj nazwę profilu!"
+		m.formFieldIdx = 0
+		return
+	}
+	if val == "" {
+		m.formError = "Wartość nie może być pusta!"
+		m.formFieldIdx = 1
+		return
+	}
+
+	if m.formKind == formDNS {
+		parts := strings.FieldsFunc(val, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t'
+		})
+		var servers []string
+		for _, sp := range parts {
+			t := strings.TrimSpace(sp)
+			if t != "" {
+				servers = append(servers, t)
+			}
+		}
+		if len(servers) == 0 {
+			m.formError = "Podaj co najmniej jeden adres IP DNS!"
+			m.formFieldIdx = 1
+			return
+		}
+		prof := dnsProfile{Name: name, Servers: servers}
+		if m.editProfKind == profActDNS && m.editProfIdx >= 0 && m.editProfIdx < len(m.cfg.DNSProfiles) {
+			m.cfg.DNSProfiles[m.editProfIdx] = prof
+			m.editProfKind = profActNone
+			m.editProfIdx = 0
+			m.lastActionTitle = "Zmieniono profil DNS"
+			m.promptMsg = "Zaktualizowano profil DNS: " + prof.Name
+		} else {
+			m.cfg.DNSProfiles = append(m.cfg.DNSProfiles, prof)
+			m.lastActionTitle = "Dodano profil DNS"
+			m.promptMsg = "Zapisano profil DNS: " + prof.Name
+		}
+		saveConfig(m.cfgPath, m.cfg)
+		m.menus = buildMenus(m.cfg)
+		m.formKind = formNone
+		m.formFieldIdx = 0
+		m.formName = ""
+		m.formValue = ""
+		m.formError = ""
+		m.lastActionOut = fmt.Sprintf("Profil: %s\nSerwery: %s\nPlik: %s", prof.Name, strings.Join(prof.Servers, ", "), m.cfgPath)
+		return
+	}
+
+	if m.formKind == formUFW {
+		norm := strings.ToLower(strings.ReplaceAll(val, " ", ""))
+		parts := strings.SplitN(norm, "/", 2)
+		inc := "deny"
+		out := "allow"
+		if len(parts) == 2 {
+			if parts[0] == "allow" || parts[0] == "deny" || parts[0] == "reject" || parts[0] == "limit" {
+				inc = parts[0]
+			}
+			if parts[1] == "allow" || parts[1] == "deny" || parts[1] == "reject" {
+				out = parts[1]
+			}
+		}
+		prof := ufwProfile{
+			Name:        name,
+			Incoming:    inc,
+			Outgoing:    out,
+			Description: fmt.Sprintf("Własny profil: incoming=%s, outgoing=%s", inc, out),
+		}
+		if m.editProfKind == profActUFW && m.editProfIdx >= 0 && m.editProfIdx < len(m.cfg.UFWProfiles) {
+			m.cfg.UFWProfiles[m.editProfIdx] = prof
+			m.editProfKind = profActNone
+			m.editProfIdx = 0
+			m.lastActionTitle = "Zmieniono profil UFW"
+			m.promptMsg = "Zaktualizowano profil UFW: " + prof.Name
+		} else {
+			m.cfg.UFWProfiles = append(m.cfg.UFWProfiles, prof)
+			m.lastActionTitle = "Dodano profil UFW"
+			m.promptMsg = "Zapisano profil UFW: " + prof.Name
+		}
+		saveConfig(m.cfgPath, m.cfg)
+		m.menus = buildMenus(m.cfg)
+		m.formKind = formNone
+		m.formFieldIdx = 0
+		m.formName = ""
+		m.formValue = ""
+		m.formError = ""
+		m.lastActionOut = fmt.Sprintf("Profil: %s\nIncoming: %s\nOutgoing: %s\nPlik: %s", prof.Name, prof.Incoming, prof.Outgoing, m.cfgPath)
+	}
+}
+
+func (m *model) handleFormKey(key string) bool {
+	if m.formKind == formNone {
+		return false
+	}
+	m.formError = ""
+	switch key {
+	case "esc", "ctrl+c":
+		m.formKind = formNone
+		m.editProfKind = profActNone
+		m.editProfIdx = 0
+		m.formFieldIdx = 0
+		m.formName = ""
+		m.formValue = ""
+		m.formError = ""
+		m.promptMsg = "Anulowano formularz"
+		return true
+	case "up", "shift+tab":
+		if m.formFieldIdx > 0 {
+			m.formFieldIdx--
+		} else {
+			m.formFieldIdx = 1
+		}
+		return true
+	case "down", "tab":
+		m.formFieldIdx = (m.formFieldIdx + 1) % 2
+		return true
+	case "backspace":
+		ptr := m.currentFieldPtr()
+		runes := []rune(*ptr)
+		if len(runes) > 0 {
+			*ptr = string(runes[:len(runes)-1])
+		}
+		return true
+	case "enter":
+		if m.formFieldIdx == 0 && strings.TrimSpace(m.formValue) == "" {
+			m.formFieldIdx = 1
+			return true
+		}
+		m.submitForm()
+		return true
+	default:
+		ptr := m.currentFieldPtr()
+		if len([]rune(key)) == 1 {
+			*ptr += key
+			return true
+		}
+		if key == "space" {
+			*ptr += " "
+			return true
+		}
+		return true
+	}
+}
+
+func (m *model) handleProfilePopupKey(key string) (bool, tea.Cmd) {
+	if m.profListKind == profActNone {
+		return false, nil
+	}
+
+	var count int
+	if m.profListKind == profActDNS {
+		count = len(m.cfg.DNSProfiles)
+	} else {
+		count = len(m.cfg.UFWProfiles)
+	}
+
+	if m.profMenuOpen {
+		switch key {
+		case "esc":
+			m.profMenuOpen = false
+			m.profMenuIdx = 0
+			m.promptMsg = "Powrót do listy profili: [↑/↓] wybierz, [Enter] opcje, [Esc] zamknij"
+			return true, nil
+		case "up", "k":
+			if m.profMenuIdx > 0 {
+				m.profMenuIdx--
+			}
+			return true, nil
+		case "down", "j":
+			if m.profMenuIdx < 2 {
+				m.profMenuIdx++
+			}
+			return true, nil
+		case "enter":
+			opt := m.profMenuIdx
+			m.profMenuOpen = false
+			m.profMenuIdx = 0
+
+			if m.profListKind == profActDNS && m.profListIdx >= 0 && m.profListIdx < len(m.cfg.DNSProfiles) {
+				prof := m.cfg.DNSProfiles[m.profListIdx]
+				kind := m.profListKind
+				idx := m.profListIdx
+				m.profListKind = profActNone
+				switch opt {
+				case 0:
+					m.promptMsg = "Wykonywanie DNS: " + prof.Name + "..."
+					act := actionDef{
+						id: "dns_run", title: "DNS: " + prof.Name, danger: false,
+						run: func(_ *model) (string, error) { return applyDNSProfile(prof) },
+					}
+					return true, runActionAsync(act, *m)
+				case 1:
+					m.profListKind = profActNone
+					m.profMenuOpen = false
+					m.editProfKind = kind
+					m.editProfIdx = idx
+					m.formKind = formDNS
+					m.formFieldIdx = 0
+					m.formName = prof.Name
+					m.formValue = strings.Join(prof.Servers, " ")
+					m.formError = ""
+					m.promptMsg = "Zmiana profilu DNS: [↑/↓] pole, [Enter] zapisz, [Esc] anuluj"
+					return true, nil
+				case 2:
+					m.cfg.DNSProfiles = append(m.cfg.DNSProfiles[:idx], m.cfg.DNSProfiles[idx+1:]...)
+					saveConfig(m.cfgPath, m.cfg)
+					m.menus = buildMenus(m.cfg)
+					ts := time.Now().Format("15:04:05")
+					m.lastActionTitle = fmt.Sprintf("[%s] Skasowano profil DNS: %s", ts, prof.Name)
+					m.lastActionOut = fmt.Sprintf("Skasowano profil DNS: %s\nZapisano w: %s", prof.Name, m.cfgPath)
+					m.promptMsg = "Skasowano profil DNS: " + prof.Name
+					return true, nil
+				}
+			}
+
+			if m.profListKind == profActUFW && m.profListIdx >= 0 && m.profListIdx < len(m.cfg.UFWProfiles) {
+				prof := m.cfg.UFWProfiles[m.profListIdx]
+				kind := m.profListKind
+				idx := m.profListIdx
+				m.profListKind = profActNone
+				switch opt {
+				case 0:
+					act := actionDef{
+						id: "ufw_run", title: "UFW: " + prof.Name, description: prof.Description, danger: true,
+						run: func(_ *model) (string, error) { return applyUFWProfile(prof) },
+					}
+					m.pendingAction = &act
+					m.confirmDanger = true
+					m.promptMsg = "Potwierdź zastosowanie profilu UFW: [y] tak, [n] nie"
+					return true, nil
+				case 1:
+					m.profListKind = profActNone
+					m.profMenuOpen = false
+					m.editProfKind = kind
+					m.editProfIdx = idx
+					m.formKind = formUFW
+					m.formFieldIdx = 0
+					m.formName = prof.Name
+					m.formValue = prof.Incoming + "/" + prof.Outgoing
+					m.formError = ""
+					m.promptMsg = "Zmiana profilu UFW: [↑/↓] pole, [Enter] zapisz, [Esc] anuluj"
+					return true, nil
+				case 2:
+					m.cfg.UFWProfiles = append(m.cfg.UFWProfiles[:idx], m.cfg.UFWProfiles[idx+1:]...)
+					saveConfig(m.cfgPath, m.cfg)
+					m.menus = buildMenus(m.cfg)
+					ts := time.Now().Format("15:04:05")
+					m.lastActionTitle = fmt.Sprintf("[%s] Skasowano profil UFW: %s", ts, prof.Name)
+					m.lastActionOut = fmt.Sprintf("Skasowano profil UFW: %s\nZapisano w: %s", prof.Name, m.cfgPath)
+					m.promptMsg = "Skasowano profil UFW: " + prof.Name
+					return true, nil
+				}
+			}
+			return true, nil
+		}
+		return true, nil
+	}
+
+	switch key {
+	case "esc":
+		m.profListKind = profActNone
+		m.profListIdx = 0
+		m.profMenuOpen = false
+		m.profMenuIdx = 0
+		m.promptMsg = "Zamknięto listę profili"
+		return true, nil
+	case "up", "k":
+		if m.profListIdx > 0 {
+			m.profListIdx--
+		}
+		return true, nil
+	case "down", "j":
+		if m.profListIdx < count-1 {
+			m.profListIdx++
+		}
+		return true, nil
+	case "enter":
+		if count > 0 {
+			m.profMenuOpen = true
+			m.profMenuIdx = 0
+			m.promptMsg = "Akcja profilu: [↑/↓] uruchom/zmień/skasuj, [Enter] zatwierdź, [Esc] wstecz"
+		}
+		return true, nil
+	}
+	return true, nil
+}
+
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		lw := computeLeftWidth(m.width)
-		m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(lw))
+		leftW := m.width / 2
+		m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
 
 	case tickMsg:
-		lw := computeLeftWidth(m.width)
-		m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(lw))
+		m.cursorBlink = !m.cursorBlink
+		leftW := m.width / 2
+		m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
 		return m, tickCmd()
 
 	case actionDoneMsg:
 		ts := time.Now().Format("15:04:05")
 		m.lastActionTitle = fmt.Sprintf("[%s] %s", ts, msg.title)
 		m.lastActionOut = msg.output
-		m.resultScroll = 0
+		m.rightScroll = 0
 		if msg.err != nil {
-			m.statusMsg = fmt.Sprintf("Błąd: %v", msg.err)
+			m.promptMsg = fmt.Sprintf("Błąd: %v", msg.err)
 		} else {
-			m.statusMsg = "OK"
+			m.promptMsg = "Gotowe: " + msg.title
 		}
-		lw := computeLeftWidth(m.width)
-		m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(lw))
+		leftW := m.width / 2
+		m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
 
 	case tea.KeyMsg:
 		key := msg.String()
+		if key == "ctrl+o" {
+			m.hiddenToShell = !m.hiddenToShell
+			if m.hiddenToShell {
+				m.promptMsg = "Ukryto do powłoki (Ctrl+O wraca do action-mc)"
+				return m, tea.ExitAltScreen
+			} else {
+				leftW := m.width / 2
+				m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+				m.promptMsg = "Przywrócono action-mc (Ctrl+O ukrywa do powłoki)"
+				return m, tea.EnterAltScreen
+			}
+		}
+		if m.hiddenToShell {
+			return m, nil
+		}
+
+		if m.handleFormKey(key) {
+			return m, nil
+		}
+
+		if m.profListKind != profActNone {
+			handled, cmd := m.handleProfilePopupKey(key)
+			if handled {
+				return m, cmd
+			}
+		}
 
 		if m.confirmDanger && m.pendingAction != nil {
 			switch key {
@@ -782,12 +1242,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				act := *m.pendingAction
 				m.confirmDanger = false
 				m.pendingAction = nil
-				m.statusMsg = "Wykonywanie: " + act.title + "..."
-				return m, runActionAsync(act)
+				m.promptMsg = "Wykonywanie: " + act.title + "..."
+				return m, runActionAsync(act, m)
 			case "n", "N", "esc", "q":
 				m.confirmDanger = false
 				m.pendingAction = nil
-				m.statusMsg = "Anulowano"
+				m.promptMsg = "Anulowano akcję"
 				return m, nil
 			}
 			return m, nil
@@ -795,12 +1255,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if m.settingsMode {
 			switch key {
-			case "esc", "s", "q":
+			case "esc", "q":
 				m.settingsMode = false
 				saveConfig(m.cfgPath, m.cfg)
-				lw := computeLeftWidth(m.width)
-				m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(lw))
-				m.statusMsg = "Zapisano ustawienia bloków"
+				leftW := m.width / 2
+				m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+				m.promptMsg = "Zapisano bloki widżetu"
 			case "up", "k":
 				if m.setIdx > 0 {
 					m.setIdx--
@@ -813,8 +1273,53 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				b := allBlocksOrder[m.setIdx]
 				m.cfg.EnabledBlocks[b] = !m.cfg.EnabledBlocks[b]
 				saveConfig(m.cfgPath, m.cfg)
-				lw := computeLeftWidth(m.width)
-				m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(lw))
+				leftW := m.width / 2
+				m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+			}
+			return m, nil
+		}
+
+		if m.menuOpen {
+			switch key {
+			case "esc", "f9":
+				m.menuOpen = false
+				m.promptMsg = "Menu zamknięte ([F9 / m] = menu)"
+			case "left", "h", "shift+tab":
+				m.menuCatIdx = (m.menuCatIdx - 1 + len(m.menus)) % len(m.menus)
+				m.menuItemIdx = 0
+			case "right", "l", "tab":
+				m.menuCatIdx = (m.menuCatIdx + 1) % len(m.menus)
+				m.menuItemIdx = 0
+			case "up", "k":
+				if m.menuItemIdx > 0 {
+					m.menuItemIdx--
+				}
+			case "down", "j":
+				items := m.menus[m.menuCatIdx].actions
+				if m.menuItemIdx < len(items)-1 {
+					m.menuItemIdx++
+				}
+			case "enter":
+				items := m.menus[m.menuCatIdx].actions
+				if len(items) > 0 && m.menuItemIdx < len(items) {
+					chosen := items[m.menuItemIdx]
+					m.menuOpen = false
+					if chosen.id == "open_dns_profiles" || chosen.id == "open_ufw_profiles" ||
+						chosen.id == "add_dns_profile" || chosen.id == "add_ufw_profile" || chosen.id == "toggle_blocks" {
+						var mMut = m
+						_, _ = chosen.run(&mMut)
+						return mMut, nil
+					}
+					if chosen.danger {
+						cp := chosen
+						m.pendingAction = &cp
+						m.confirmDanger = true
+						m.promptMsg = "Wymagane potwierdzenie [y/n]: " + chosen.title
+						return m, nil
+					}
+					m.promptMsg = "Wykonywanie: " + chosen.title + "..."
+					return m, runActionAsync(chosen, m)
+				}
 			}
 			return m, nil
 		}
@@ -823,54 +1328,259 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c", "q", "f10":
 			saveConfig(m.cfgPath, m.cfg)
 			return m, tea.Quit
-		case "s":
-			m.settingsMode = true
-			m.statusMsg = "Ustawienia widżetu: [Spacja/Enter] przełącz blok, [s/Esc] powrót"
+		case "f9", "m", "enter":
+			m.menuOpen = true
+			m.promptMsg = "Menu otwarte: [←/→] kategoria, [↑/↓] akcja, [Enter] uruchom, [Esc] zamknij"
+		case "left", "h":
+			m.menuOpen = true
+			m.menuCatIdx = (m.menuCatIdx - 1 + len(m.menus)) % len(m.menus)
+			m.menuItemIdx = 0
+			m.promptMsg = "Menu otwarte: [←/→] kategoria, [↑/↓] akcja, [Enter] uruchom"
+		case "right", "l":
+			m.menuOpen = true
+			m.menuCatIdx = (m.menuCatIdx + 1) % len(m.menus)
+			m.menuItemIdx = 0
+			m.promptMsg = "Menu otwarte: [←/→] kategoria, [↑/↓] akcja, [Enter] uruchom"
 		case "pgup":
-			if m.resultScroll > 0 {
-				m.resultScroll -= 4
-				if m.resultScroll < 0 {
-					m.resultScroll = 0
+			if m.rightScroll > 0 {
+				m.rightScroll -= 4
+				if m.rightScroll < 0 {
+					m.rightScroll = 0
 				}
 			}
 		case "pgdown":
-			m.resultScroll += 4
-		case "tab", "right", "l":
-			m.catIdx = (m.catIdx + 1) % len(m.categories)
-			m.actIdx = 0
-		case "shift+tab", "left", "h":
-			m.catIdx = (m.catIdx - 1 + len(m.categories)) % len(m.categories)
-			m.actIdx = 0
+			m.rightScroll += 4
 		case "up", "k":
-			if m.actIdx > 0 {
-				m.actIdx--
+			if m.leftScroll > 0 {
+				m.leftScroll -= 2
+				if m.leftScroll < 0 {
+					m.leftScroll = 0
+				}
 			}
 		case "down", "j":
-			acts := m.categories[m.catIdx].actions
-			if m.actIdx < len(acts)-1 {
-				m.actIdx++
-			}
-		case "enter":
-			acts := m.categories[m.catIdx].actions
-			if len(acts) > 0 && m.actIdx < len(acts) {
-				chosen := acts[m.actIdx]
-				if chosen.danger {
-					cp := chosen
-					m.pendingAction = &cp
-					m.confirmDanger = true
-					m.statusMsg = "Wymagane potwierdzenie [y/n]"
-					return m, nil
-				}
-				m.statusMsg = "Wykonywanie: " + chosen.title + "..."
-				return m, runActionAsync(chosen)
-			}
+			m.leftScroll += 2
 		}
 	}
 
 	return m, nil
 }
 
+func renderFormBox(m model) string {
+	f1Prefix := "  "
+	f2Prefix := "  "
+	f1Cur := ""
+	f2Cur := ""
+	if m.formFieldIdx == 0 {
+		f1Prefix = "▸ "
+		f1Cur = "█"
+	} else {
+		f2Prefix = "▸ "
+		f2Cur = "█"
+	}
+
+	if m.formKind == formDNS {
+		lines := []string{
+			"FORMULARZ: PROFIL DNS",
+			"",
+			f1Prefix + "Nazwa profilu:",
+			"  [" + m.formName + f1Cur + "]",
+			"",
+			f2Prefix + "IP serwerów (np. 1.1.1.1 9.9.9.9):",
+			"  [" + m.formValue + f2Cur + "]",
+		}
+		if m.formError != "" {
+			lines = append(lines, "", "Błąd: "+m.formError)
+		}
+		lines = append(lines, "", "[↑/↓] zmień pole  [Enter] zapisz  [Esc] anuluj")
+		return strings.Join(lines, "\n")
+	}
+
+	lines := []string{
+		"FORMULARZ: PROFIL UFW",
+		"",
+		f1Prefix + "Nazwa profilu:",
+		"  [" + m.formName + f1Cur + "]",
+		"",
+		f2Prefix + "Polityka in/out (deny/allow, deny/deny):",
+		"  [" + m.formValue + f2Cur + "]",
+	}
+	if m.formError != "" {
+		lines = append(lines, "", "Błąd: "+m.formError)
+	}
+	lines = append(lines, "", "[↑/↓] zmień pole  [Enter] zapisz  [Esc] anuluj")
+	return strings.Join(lines, "\n")
+}
+
+func renderProfilePopup(m model, paneW int) string {
+	boxW := paneW - 4
+	if boxW < 36 {
+		boxW = 36
+	}
+	if boxW > 64 {
+		boxW = 64
+	}
+
+	var title string
+	var items []string
+	if m.profListKind == profActDNS {
+		title = " PROFILE DNS (POPUP) "
+		for _, p := range m.cfg.DNSProfiles {
+			items = append(items, fmt.Sprintf("%s (%s)", p.Name, strings.Join(p.Servers, ", ")))
+		}
+	} else {
+		title = " PROFILE UFW (POPUP) "
+		for _, p := range m.cfg.UFWProfiles {
+			items = append(items, fmt.Sprintf("%s (%s/%s)", p.Name, p.Incoming, p.Outgoing))
+		}
+	}
+
+	var rows []string
+	rows = append(rows, lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("0")).
+		Background(lipgloss.Color("6")).
+		Width(boxW).
+		Render(title))
+
+	if len(items) == 0 {
+		rows = append(rows, lipgloss.NewStyle().
+			Foreground(lipgloss.Color("3")).
+			Width(boxW).
+			Render(" Brak zapisanych profili. "))
+	} else {
+		for i, lbl := range items {
+			txt := " " + lbl
+			runes := []rune(txt)
+			if len(runes) > boxW {
+				txt = string(runes[:boxW-1]) + "…"
+			} else {
+				txt += strings.Repeat(" ", boxW-len(runes))
+			}
+			if i == m.profListIdx {
+				rows = append(rows, lipgloss.NewStyle().
+					Bold(true).
+					Foreground(lipgloss.Color("0")).
+					Background(lipgloss.Color("2")).
+					Render(txt))
+			} else {
+				rows = append(rows, lipgloss.NewStyle().
+					Foreground(lipgloss.Color("15")).
+					Background(lipgloss.Color("4")).
+					Render(txt))
+			}
+		}
+	}
+
+	if m.profMenuOpen && len(items) > 0 && m.profListIdx < len(items) {
+		subOpts := []string{"uruchom", "zmień", "skasuj"}
+		rows = append(rows, lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("0")).
+			Background(lipgloss.Color("3")).
+			Width(boxW).
+			Render(" Wybierz akcję dla profilu: "))
+
+		for j, optName := range subOpts {
+			sTxt := "   ▸ " + optName
+			sRunes := []rune(sTxt)
+			if len(sRunes) > boxW {
+				sTxt = string(sRunes[:boxW-1]) + "…"
+			} else {
+				sTxt += strings.Repeat(" ", boxW-len(sRunes))
+			}
+			if j == m.profMenuIdx {
+				rows = append(rows, lipgloss.NewStyle().
+					Bold(true).
+					Foreground(lipgloss.Color("0")).
+					Background(lipgloss.Color("6")).
+					Render(sTxt))
+			} else {
+				rows = append(rows, lipgloss.NewStyle().
+					Foreground(lipgloss.Color("15")).
+					Background(lipgloss.Color("0")).
+					Render(sTxt))
+			}
+		}
+	}
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("6")).
+		Padding(0, 1).
+		Render(strings.Join(rows, "\n"))
+}
+
+func renderDropdownMenu(m model, paneW int) string {
+	cat := m.menus[m.menuCatIdx]
+	boxW := paneW - 4
+	if boxW < 34 {
+		boxW = 34
+	}
+	if boxW > 64 {
+		boxW = 64
+	}
+
+	var rows []string
+	header := fmt.Sprintf(" MENU: %s ", strings.ToUpper(cat.label))
+	rows = append(rows, lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("0")).
+		Background(lipgloss.Color("6")).
+		Width(boxW).
+		Render(header))
+
+	for i, act := range cat.actions {
+		tag := ""
+		if act.danger {
+			tag = " [!]"
+		}
+		txt := fmt.Sprintf(" %s%s", act.title, tag)
+		runes := []rune(txt)
+		if len(runes) > boxW {
+			txt = string(runes[:boxW-1]) + "…"
+		} else {
+			txt += strings.Repeat(" ", boxW-len(runes))
+		}
+		if i == m.menuItemIdx {
+			rows = append(rows, lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("0")).
+				Background(lipgloss.Color("2")).
+				Render(txt))
+		} else {
+			rows = append(rows, lipgloss.NewStyle().
+				Foreground(lipgloss.Color("15")).
+				Background(lipgloss.Color("4")).
+				Render(txt))
+		}
+	}
+
+	desc := ""
+	if len(cat.actions) > 0 && m.menuItemIdx < len(cat.actions) {
+		desc = " " + cat.actions[m.menuItemIdx].description
+	}
+	dRunes := []rune(desc)
+	if len(dRunes) > boxW {
+		desc = string(dRunes[:boxW-1]) + "…"
+	} else {
+		desc += strings.Repeat(" ", boxW-len(dRunes))
+	}
+	rows = append(rows, lipgloss.NewStyle().
+		Foreground(lipgloss.Color("3")).
+		Background(lipgloss.Color("0")).
+		Render(desc))
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("6")).
+		Padding(0, 1).
+		Render(strings.Join(rows, "\n"))
+}
+
 func (m model) View() string {
+	if m.hiddenToShell {
+		return ""
+	}
 	w := m.width
 	if w < 60 {
 		w = 80
@@ -880,23 +1590,24 @@ func (m model) View() string {
 		h = 24
 	}
 
-	// 1. Górny pasek menu kategorii (zawsze 1 wiersz)
-	var tabs []string
-	for i, cat := range m.categories {
+	var barItems []string
+	for i, cat := range m.menus {
 		lbl := fmt.Sprintf(" %s ", cat.label)
-		if i == m.catIdx {
-			tabs = append(tabs, lipgloss.NewStyle().
+		if m.menuOpen && i == m.menuCatIdx {
+			barItems = append(barItems, lipgloss.NewStyle().
 				Bold(true).
 				Foreground(lipgloss.Color("0")).
 				Background(lipgloss.Color("6")).
 				Render(lbl))
 		} else {
-			tabs = append(tabs, lipgloss.NewStyle().
-				Foreground(lipgloss.Color("7")).
-				Background(lipgloss.Color("8")).
+			barItems = append(barItems, lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("3")).
+				Background(lipgloss.Color("4")).
 				Render(lbl))
 		}
 	}
+
 	topBar := lipgloss.NewStyle().
 		Background(lipgloss.Color("4")).
 		Foreground(lipgloss.Color("15")).
@@ -905,46 +1616,47 @@ func (m model) View() string {
 		Height(1).
 		MaxHeight(1).
 		Padding(0, 1).
-		Render("ACTION MC  " + strings.Join(tabs, " ") + "  | " + m.statusMsg)
+		Render(strings.Join(barItems, "  "))
 
-	// Łączna wysokość obszaru roboczego między topBar (1) a bottomBar (1)
-	workH := h - 2
+	workH := h - 3
 	if workH < 10 {
 		workH = 10
 	}
 
-	leftW := computeLeftWidth(w)
-	rightW := w - leftW - 3
-	if rightW < 28 {
-		rightW = 28
+	leftW := w / 2
+	if leftW < 30 {
+		leftW = 30
+	}
+	rightW := w - leftW - 1
+	if rightW < 30 {
+		rightW = 30
 	}
 
-	// Lewa kolumna składa się z 2 pionowych ramek: górna (menu/akcje) + dolna (widżet na żywo)
-	// Każda ramka ma 2 wiersze obramowania -> łącznie 4 wiersze ramek
-	leftAvailH := workH - 4
-	if leftAvailH < 8 {
-		leftAvailH = 8
+	paneBoxH := workH - 2
+	if paneBoxH < 6 {
+		paneBoxH = 6
 	}
-	liveBoxH := leftAvailH * 42 / 100
-	if liveBoxH < 6 {
-		liveBoxH = 6
-	}
-	menuBoxH := leftAvailH - liveBoxH
-	if menuBoxH < 5 {
-		menuBoxH = 5
+	paneRows := paneBoxH - 1
+	if paneRows < 2 {
+		paneRows = 2
 	}
 
-	// 2a. Lewa góra: akcje / potwierdzenie / ustawienia bloków
-	var menuContent string
-	if m.confirmDanger && m.pendingAction != nil {
-		menuContent = fmt.Sprintf(
+	var leftContent string
+	var leftTitle string
+	if m.formKind != formNone {
+		leftTitle = "LEWE OKNO: FORMULARZ"
+		leftContent = renderFormBox(m)
+	} else if m.confirmDanger && m.pendingAction != nil {
+		leftTitle = "LEWE OKNO: POTWIERDZENIE"
+		leftContent = fmt.Sprintf(
 			"POTWIERDŹ AKCJĘ\n\nAkcja: %s\nOpis:  %s\n\n[y / Enter] wykonaj\n[n / Esc] anuluj",
 			m.pendingAction.title,
 			m.pendingAction.description,
 		)
 	} else if m.settingsMode {
+		leftTitle = "LEWE OKNO: BLOKI WIDŻETU"
 		var rows []string
-		rows = append(rows, "BLOKI WIDŻETU ([Spacja] przełącz)")
+		rows = append(rows, "BLOKI WIDŻETU ([Spacja/Enter] przełącz)")
 		for i, b := range allBlocksOrder {
 			mark := "[ ]"
 			if m.cfg.EnabledBlocks[b] {
@@ -956,88 +1668,92 @@ func (m model) View() string {
 			}
 			rows = append(rows, fmt.Sprintf("%s%s %s", prefix, mark, blockLabel(b)))
 		}
-		menuContent = strings.Join(rows, "\n")
+		rows = append(rows, "", "[Esc] zapisz i zamknij")
+		leftContent = strings.Join(rows, "\n")
 	} else {
-		cat := m.categories[m.catIdx]
-		var lines []string
-		lines = append(lines, fmt.Sprintf("KATEGORIA: %s", strings.ToUpper(cat.label)))
-		for i, act := range cat.actions {
-			prefix := "  "
-			tag := ""
-			if act.danger {
-				tag = " [!]"
-			}
-			line := fmt.Sprintf("%s%s%s", prefix, act.title, tag)
-			if i == m.actIdx {
-				line = lipgloss.NewStyle().
-					Bold(true).
-					Foreground(lipgloss.Color("0")).
-					Background(lipgloss.Color("2")).
-					Render("▸ " + act.title + tag)
-			}
-			lines = append(lines, line)
-		}
-		if len(cat.actions) > 0 && m.actIdx < len(cat.actions) {
-			lines = append(lines, "Opis: "+cat.actions[m.actIdx].description)
-		}
-		menuContent = strings.Join(lines, "\n")
+		leftTitle = "LEWE OKNO: WIDŻET (NA ŻYWO)"
+		leftContent = m.liveWidgetText
 	}
 
-	menuVisible := renderViewportWithScrollbar(menuContent, 0, menuBoxH, leftW-4)
-	menuPanel := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("6")).
-		Width(leftW).
-		MaxWidth(leftW).
-		Height(menuBoxH).
-		MaxHeight(menuBoxH+2).
-		Padding(0, 1).
-		Render(menuVisible)
-
-	// 2b. Lewa dół: WIDŻET (NA ŻYWO) przeniesiony pod menu/akcje
-	liveVisible := renderViewportWithScrollbar(m.liveWidgetText, 0, liveBoxH-1, leftW-4)
-	livePanel := lipgloss.NewStyle().
+	leftTextCols := leftW - 4
+	if leftTextCols < 12 {
+		leftTextCols = 12
+	}
+	leftViewport := renderViewportWithScrollbar(leftContent, m.leftScroll, paneRows, leftTextCols)
+	leftPanel := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("2")).
 		Width(leftW).
 		MaxWidth(leftW).
-		Height(liveBoxH).
-		MaxHeight(liveBoxH+2).
+		Height(paneBoxH).
+		MaxHeight(paneBoxH+2).
 		Padding(0, 1).
-		Render("WIDŻET (NA ŻYWO)\n" + liveVisible)
+		Render(leftTitle + "\n" + leftViewport)
 
-	leftColumn := lipgloss.JoinVertical(lipgloss.Left, menuPanel, livePanel)
-
-	// 3. Prawa kolumna: duży panel WYNIK ze zablokowanym rozmiarem i bocznym paskiem przewijania
-	resultBoxH := workH - 2
-	if resultBoxH < 6 {
-		resultBoxH = 6
+	rightTextCols := rightW - 4
+	if rightTextCols < 12 {
+		rightTextCols = 12
 	}
-	// 1 wiersz na nagłówek "WYNIK: ..." + pozostałe wiersze na treść z paskiem przewijania po prawej
-	resultRows := resultBoxH - 1
-	if resultRows < 2 {
-		resultRows = 2
-	}
-	// Szerokość wewnętrzna: rightW - 2 (padding) - 2 (spacja + znak paska przewijania)
-	resultTextCols := rightW - 4
-	if resultTextCols < 12 {
-		resultTextCols = 12
-	}
-
-	resultViewport := renderViewportWithScrollbar(m.lastActionOut, m.resultScroll, resultRows, resultTextCols)
-	resultPanel := lipgloss.NewStyle().
+	rightViewport := renderViewportWithScrollbar(m.lastActionOut, m.rightScroll, paneRows, rightTextCols)
+	rightPanel := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("5")).
 		Width(rightW).
 		MaxWidth(rightW).
-		Height(resultBoxH).
-		MaxHeight(resultBoxH+2).
+		Height(paneBoxH).
+		MaxHeight(paneBoxH+2).
 		Padding(0, 1).
-		Render("WYNIK: " + m.lastActionTitle + "\n" + resultViewport)
+		Render("PRAWE OKNO: " + m.lastActionTitle + "\n" + rightViewport)
 
-	mainBody := lipgloss.JoinHorizontal(lipgloss.Top, leftColumn, " ", resultPanel)
+	mainBody := lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, rightPanel)
 
-	// 4. Dolny pasek skrótów (zawsze 1 wiersz)
+	if m.formKind == formNone && m.menuOpen {
+		dd := renderDropdownMenu(m, leftW)
+		ddLines := strings.Split(dd, "\n")
+		bodyLines := strings.Split(mainBody, "\n")
+		for i := 0; i < len(ddLines) && i < len(bodyLines); i++ {
+			bRunes := []rune(bodyLines[i])
+			dRunes := []rune(ddLines[i])
+			colStart := 2
+			if colStart+len(dRunes) < len(bRunes) {
+				copy(bRunes[colStart:colStart+len(dRunes)], dRunes)
+				bodyLines[i] = string(bRunes)
+			}
+		}
+		mainBody = strings.Join(bodyLines, "\n")
+	} else if m.formKind == formNone && m.profListKind != profActNone {
+		pp := renderProfilePopup(m, leftW)
+		ppLines := strings.Split(pp, "\n")
+		bodyLines := strings.Split(mainBody, "\n")
+		for i := 0; i < len(ppLines) && i < len(bodyLines); i++ {
+			bRunes := []rune(bodyLines[i])
+			dRunes := []rune(ppLines[i])
+			colStart := 2
+			if colStart+len(dRunes) < len(bRunes) {
+				copy(bRunes[colStart:colStart+len(dRunes)], dRunes)
+				bodyLines[i] = string(bRunes)
+			}
+		}
+		mainBody = strings.Join(bodyLines, "\n")
+	}
+
+	curChar := " "
+	if m.cursorBlink {
+		curChar = "█"
+	}
+	cursorStyled := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2")).Render(curChar)
+	promptPrefix := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6")).Render("action-mc> ")
+
+	terminalBar := lipgloss.NewStyle().
+		Background(lipgloss.Color("0")).
+		Foreground(lipgloss.Color("15")).
+		Width(w).
+		MaxWidth(w).
+		Height(1).
+		MaxHeight(1).
+		Padding(0, 1).
+		Render(promptPrefix + m.promptMsg + " " + cursorStyled)
+
 	bottomBar := lipgloss.NewStyle().
 		Background(lipgloss.Color("7")).
 		Foreground(lipgloss.Color("0")).
@@ -1046,9 +1762,9 @@ func (m model) View() string {
 		Height(1).
 		MaxHeight(1).
 		Padding(0, 1).
-		Render(" Tab/←→: kategoria  ↑↓: akcja  Enter: uruchom  PgUp/PgDn: przewiń wynik  s: bloki  q/F10: wyjście ")
+		Render(" Ctrl+O: ukryj/powłoka  F9/m/Enter: menu  ←→: kategoria  ↑↓: akcja/lewe  PgUp/PgDn: prawe  q/F10: wyjście ")
 
-	return topBar + "\n" + mainBody + "\n" + bottomBar
+	return topBar + "\n" + mainBody + "\n" + terminalBar + "\n" + bottomBar
 }
 
 func main() {
