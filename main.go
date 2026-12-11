@@ -14,6 +14,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+var spinnerFrames = []string{"|", "/", "-", "\\"}
+
 type blockID string
 
 const (
@@ -103,9 +105,22 @@ const (
 	profActNone profileActionKind = ""
 	profActDNS  profileActionKind = "dns"
 	profActUFW  profileActionKind = "ufw"
+	profActNM   profileActionKind = "nm"
+)
+
+type nmPopupInputKind string
+
+const (
+	nmInputNone       nmPopupInputKind = ""
+	nmInputCloneName  nmPopupInputKind = "clone"
+	nmInputExportPath nmPopupInputKind = "export"
+	nmInputWGPath     nmPopupInputKind = "wg_path"
+	nmInputOVPNPath   nmPopupInputKind = "ovpn_path"
+	nmInputEthSpec    nmPopupInputKind = "eth_spec"
 )
 
 type tickMsg time.Time
+type spinTickMsg time.Time
 
 type actionDoneMsg struct {
 	title  string
@@ -142,6 +157,7 @@ type model struct {
 	profListIdx     int
 	profMenuOpen    bool
 	profMenuIdx     int
+	nmProfilesCache []nmProfile
 	editProfKind    profileActionKind
 	editProfIdx     int
 	cfg             tuiConfig
@@ -151,9 +167,17 @@ type model struct {
 	lastActionOut   string
 	leftScroll      int
 	rightScroll     int
+	zoomMode        int // 0=podział, 1=tylko lewe okno, 2=tylko prawe okno
+	zoomCycleCount  int
+	nmInputKind     nmPopupInputKind
+	nmInputBuf      string
+	nmTargetUUID    string
+	nmTargetName    string
 	promptMsg       string
 	cursorBlink     bool
 	hiddenToShell   bool
+	actionRunning   bool
+	spinnerIdx      int
 }
 
 func configFilePath() string {
@@ -654,6 +678,22 @@ who -a 2>/dev/null || who`
 				return execShell("pkexec systemctl restart NetworkManager", 20)
 			},
 		},
+		{
+			id: "open_nm_profiles", title: "Profile połączeń ▸", description: "Lista profili NM w popup: aktywuj/wyłącz, backup, przywróć, skasuj",
+			run: func(m *model) (string, error) {
+				profs, err := nmGetProfiles()
+				if err != nil {
+					return "", err
+				}
+				m.nmProfilesCache = profs
+				m.profListKind = profActNM
+				m.profListIdx = 0
+				m.profMenuOpen = false
+				m.profMenuIdx = 0
+				m.promptMsg = "Profile połączeń: [↑/↓] wybierz, [Enter] opcje, [Esc] zamknij"
+				return nmListReport("name")
+			},
+		},
 	}
 
 	var secActions = []actionDef{
@@ -698,9 +738,9 @@ sigtool --info /var/lib/clamav/daily.cvd /var/lib/clamav/daily.cld 2>/dev/null |
 			},
 		},
 		{
-			id: "lynis_audit", title: "Uruchom audyt Lynis", description: "pkexec lynis audit system --no-colors", danger: true,
+			id: "lynis_audit", title: "Uruchom audyt Lynis", description: "pkexec lynis audit system (w kolorze)", danger: true,
 			run: func(_ *model) (string, error) {
-				return execShell("pkexec lynis audit system --no-colors | tail -n 45", 90)
+				return execShell("pkexec env TERM=xterm-256color FORCE_COLOR=1 lynis audit system --quick | tail -n 55", 90)
 			},
 		},
 	}
@@ -775,6 +815,12 @@ func (m model) Init() tea.Cmd {
 func tickCmd() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
 		return tickMsg(t)
+	})
+}
+
+func spinTickCmd() tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(t time.Time) tea.Msg {
+		return spinTickMsg(t)
 	})
 }
 
@@ -1043,10 +1089,15 @@ func (m *model) handleProfilePopupKey(key string) (bool, tea.Cmd) {
 	}
 
 	var count int
-	if m.profListKind == profActDNS {
+	maxSubOpt := 2
+	switch m.profListKind {
+	case profActDNS:
 		count = len(m.cfg.DNSProfiles)
-	} else {
+	case profActUFW:
 		count = len(m.cfg.UFWProfiles)
+	case profActNM:
+		count = len(m.nmProfilesCache)
+		maxSubOpt = 10
 	}
 
 	if m.profMenuOpen {
@@ -1062,7 +1113,7 @@ func (m *model) handleProfilePopupKey(key string) (bool, tea.Cmd) {
 			}
 			return true, nil
 		case "down", "j":
-			if m.profMenuIdx < 2 {
+			if m.profMenuIdx < maxSubOpt {
 				m.profMenuIdx++
 			}
 			return true, nil
@@ -1071,6 +1122,110 @@ func (m *model) handleProfilePopupKey(key string) (bool, tea.Cmd) {
 			m.profMenuOpen = false
 			m.profMenuIdx = 0
 
+			if m.profListKind == profActNM && m.profListIdx >= 0 && m.profListIdx < len(m.nmProfilesCache) {
+				prof := m.nmProfilesCache[m.profListIdx]
+				m.profListKind = profActNone
+				switch opt {
+				case 0:
+					m.actionRunning = true
+					m.spinnerIdx = 0
+					m.promptMsg = "Odświeżanie profili NM..."
+					act := actionDef{
+						id: "nm_refresh", title: "Odśwież profile NM",
+						run: func(_ *model) (string, error) { return nmListReport("name") },
+					}
+					return true, tea.Batch(runActionAsync(act, *m), spinTickCmd())
+				case 1:
+					m.actionRunning = true
+					m.spinnerIdx = 0
+					subcmd := "up"
+					label := "Aktywuj NM: " + prof.Name
+					if prof.Status == "Aktywne" {
+						subcmd = "down"
+						label = "Wyłącz NM: " + prof.Name
+					}
+					m.promptMsg = label + "..."
+					act := actionDef{
+						id: "nm_toggle", title: label, danger: false,
+						run: func(_ *model) (string, error) {
+							return nmRunPrivileged("connection", subcmd, "uuid", prof.UUID)
+						},
+					}
+					return true, tea.Batch(runActionAsync(act, *m), spinTickCmd())
+				case 2:
+					m.actionRunning = true
+					m.spinnerIdx = 0
+					m.promptMsg = "Szczegóły profilu: " + prof.Name + "..."
+					act := actionDef{
+						id: "nm_inspect", title: "Szczegóły NM: " + prof.Name,
+						run: func(_ *model) (string, error) { return nmInspectProfile(prof.UUID) },
+					}
+					return true, tea.Batch(runActionAsync(act, *m), spinTickCmd())
+				case 3:
+					m.actionRunning = true
+					m.spinnerIdx = 0
+					m.promptMsg = "Przełączanie autoconnect: " + prof.Name + "..."
+					act := actionDef{
+						id: "nm_autoconnect", title: "Autoconnect NM: " + prof.Name,
+						run: func(_ *model) (string, error) { return nmToggleAutoconnect(prof.UUID) },
+					}
+					return true, tea.Batch(runActionAsync(act, *m), spinTickCmd())
+				case 4:
+					m.nmInputKind = nmInputCloneName
+					m.nmInputBuf = prof.Name + "-kopia"
+					m.nmTargetUUID = prof.UUID
+					m.nmTargetName = prof.Name
+					m.promptMsg = "Nowa nazwa kopii [" + prof.Name + "-kopia]: [Enter] zatwierdź, [Esc] anuluj"
+					return true, nil
+				case 5:
+					m.nmInputKind = nmInputExportPath
+					ext := ".nmconnection"
+					if prof.Type == "vpn" {
+						ext = ".ovpn"
+					}
+					m.nmInputBuf = prof.Name + ext
+					m.nmTargetUUID = prof.UUID
+					m.nmTargetName = prof.Name
+					m.promptMsg = "Ścieżka eksportu: [Enter] zapisz, [Esc] anuluj"
+					return true, nil
+				case 6:
+					m.nmInputKind = nmInputWGPath
+					m.nmInputBuf = ""
+					m.promptMsg = "Ścieżka pliku WireGuard (.conf): [Enter] importuj, [Esc] anuluj"
+					return true, nil
+				case 7:
+					m.nmInputKind = nmInputOVPNPath
+					m.nmInputBuf = ""
+					m.promptMsg = "Ścieżka pliku OpenVPN (.ovpn): [Enter] importuj, [Esc] anuluj"
+					return true, nil
+				case 8:
+					m.nmInputKind = nmInputEthSpec
+					m.nmInputBuf = "Wired-profil|*|192.168.1.100/24|192.168.1.1|1.1.1.1"
+					m.promptMsg = "Ethernet (Nazwa|if|IP/maska|gw|dns): [Enter] dodaj, [Esc] anuluj"
+					return true, nil
+				case 9:
+					m.actionRunning = true
+					m.spinnerIdx = 0
+					m.promptMsg = "Backup profili NM..."
+					act := actionDef{
+						id: "nm_backup", title: "Backup profili NM", danger: false,
+						run: func(_ *model) (string, error) { return nmBackupDefault() },
+					}
+					return true, tea.Batch(runActionAsync(act, *m), spinTickCmd())
+				case 10:
+					act := actionDef{
+						id: "nm_delete", title: "Usuń profil NM: " + prof.Name, description: "UUID: " + prof.UUID, danger: true,
+						run: func(_ *model) (string, error) {
+							return nmRunPrivileged("connection", "delete", "uuid", prof.UUID)
+						},
+					}
+					m.pendingAction = &act
+					m.confirmDanger = true
+					m.promptMsg = "Potwierdź usunięcie profilu NM: [y] tak, [n] nie"
+					return true, nil
+				}
+			}
+
 			if m.profListKind == profActDNS && m.profListIdx >= 0 && m.profListIdx < len(m.cfg.DNSProfiles) {
 				prof := m.cfg.DNSProfiles[m.profListIdx]
 				kind := m.profListKind
@@ -1078,12 +1233,14 @@ func (m *model) handleProfilePopupKey(key string) (bool, tea.Cmd) {
 				m.profListKind = profActNone
 				switch opt {
 				case 0:
+					m.actionRunning = true
+					m.spinnerIdx = 0
 					m.promptMsg = "Wykonywanie DNS: " + prof.Name + "..."
 					act := actionDef{
 						id: "dns_run", title: "DNS: " + prof.Name, danger: false,
 						run: func(_ *model) (string, error) { return applyDNSProfile(prof) },
 					}
-					return true, runActionAsync(act, *m)
+					return true, tea.Batch(runActionAsync(act, *m), spinTickCmd())
 				case 1:
 					m.profListKind = profActNone
 					m.profMenuOpen = false
@@ -1173,11 +1330,109 @@ func (m *model) handleProfilePopupKey(key string) (bool, tea.Cmd) {
 		if count > 0 {
 			m.profMenuOpen = true
 			m.profMenuIdx = 0
-			m.promptMsg = "Akcja profilu: [↑/↓] uruchom/zmień/skasuj, [Enter] zatwierdź, [Esc] wstecz"
+			m.promptMsg = "Akcja profilu: [↑/↓] wybierz opcję, [Enter] zatwierdź, [Esc] wstecz"
 		}
 		return true, nil
 	}
 	return true, nil
+}
+
+func (m model) handleNMInputKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc", "ctrl+c":
+		m.nmInputKind = nmInputNone
+		m.nmInputBuf = ""
+		m.nmTargetUUID = ""
+		m.nmTargetName = ""
+		m.promptMsg = "Anulowano akcję NM"
+		return m, nil
+	case "backspace":
+		runes := []rune(m.nmInputBuf)
+		if len(runes) > 0 {
+			m.nmInputBuf = string(runes[:len(runes)-1])
+		}
+		return m, nil
+	case "space":
+		m.nmInputBuf += " "
+		return m, nil
+	case "enter":
+		val := strings.TrimSpace(m.nmInputBuf)
+		kind := m.nmInputKind
+		uuid := m.nmTargetUUID
+		name := m.nmTargetName
+		m.nmInputKind = nmInputNone
+		m.nmInputBuf = ""
+		m.nmTargetUUID = ""
+		m.nmTargetName = ""
+
+		m.actionRunning = true
+		m.spinnerIdx = 0
+		switch kind {
+		case nmInputCloneName:
+			if val == "" {
+				val = name + "-kopia"
+			}
+			m.promptMsg = "Duplikowanie profilu NM..."
+			act := actionDef{
+				id: "nm_clone", title: "Duplikuj NM: " + val,
+				run: func(_ *model) (string, error) { return nmCloneProfile(uuid, val) },
+			}
+			return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
+		case nmInputExportPath:
+			if val == "" {
+				val = name + ".nmconnection"
+			}
+			m.promptMsg = "Eksport profilu NM..."
+			act := actionDef{
+				id: "nm_export", title: "Eksport NM: " + name,
+				run: func(_ *model) (string, error) { return nmExportProfile(uuid, val) },
+			}
+			return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
+		case nmInputWGPath:
+			m.promptMsg = "Import WireGuard (.conf)..."
+			act := actionDef{
+				id: "nm_wg", title: "WireGuard z pliku: " + val,
+				run: func(_ *model) (string, error) { return nmImportWireGuardFile(val, "") },
+			}
+			return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
+		case nmInputOVPNPath:
+			m.promptMsg = "Import OpenVPN (.ovpn)..."
+			act := actionDef{
+				id: "nm_ovpn", title: "OpenVPN z pliku: " + val,
+				run: func(_ *model) (string, error) { return nmImportOpenVPNFile(val, "", "", "") },
+			}
+			return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
+		case nmInputEthSpec:
+			parts := strings.Split(val, "|")
+			pAt := func(i int) string {
+				if i < len(parts) {
+					return strings.TrimSpace(parts[i])
+				}
+				return ""
+			}
+			eName := pAt(0)
+			if eName == "" {
+				eName = "Wired-profil"
+			}
+			eIf := pAt(1)
+			eIP := pAt(2)
+			eGW := pAt(3)
+			eDNS := pAt(4)
+			m.promptMsg = "Dodawanie profilu Ethernet..."
+			act := actionDef{
+				id: "nm_eth", title: "Ethernet: " + eName,
+				run: func(_ *model) (string, error) { return nmAddEthernetProfile(eName, eIf, eIP, eGW, eDNS) },
+			}
+			return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
+		}
+		m.actionRunning = false
+		return m, nil
+	default:
+		if len([]rune(key)) == 1 {
+			m.nmInputBuf += key
+		}
+		return m, nil
+	}
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1188,6 +1443,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		leftW := m.width / 2
 		m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
 
+	case spinTickMsg:
+		if m.actionRunning {
+			m.spinnerIdx = (m.spinnerIdx + 1) % len(spinnerFrames)
+			return m, spinTickCmd()
+		}
+		return m, nil
+
 	case tickMsg:
 		m.cursorBlink = !m.cursorBlink
 		leftW := m.width / 2
@@ -1195,6 +1457,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tickCmd()
 
 	case actionDoneMsg:
+		m.actionRunning = false
 		ts := time.Now().Format("15:04:05")
 		m.lastActionTitle = fmt.Sprintf("[%s] %s", ts, msg.title)
 		m.lastActionOut = msg.output
@@ -1225,6 +1488,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		if m.nmInputKind != nmInputNone {
+			return m.handleNMInputKey(key)
+		}
+
 		if m.handleFormKey(key) {
 			return m, nil
 		}
@@ -1242,8 +1509,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				act := *m.pendingAction
 				m.confirmDanger = false
 				m.pendingAction = nil
+				m.actionRunning = true
+				m.spinnerIdx = 0
 				m.promptMsg = "Wykonywanie: " + act.title + "..."
-				return m, runActionAsync(act, m)
+				return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
 			case "n", "N", "esc", "q":
 				m.confirmDanger = false
 				m.pendingAction = nil
@@ -1304,7 +1573,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if len(items) > 0 && m.menuItemIdx < len(items) {
 					chosen := items[m.menuItemIdx]
 					m.menuOpen = false
-					if chosen.id == "open_dns_profiles" || chosen.id == "open_ufw_profiles" ||
+					if chosen.id == "open_dns_profiles" || chosen.id == "open_ufw_profiles" || chosen.id == "open_nm_profiles" ||
 						chosen.id == "add_dns_profile" || chosen.id == "add_ufw_profile" || chosen.id == "toggle_blocks" {
 						var mMut = m
 						_, _ = chosen.run(&mMut)
@@ -1317,8 +1586,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.promptMsg = "Wymagane potwierdzenie [y/n]: " + chosen.title
 						return m, nil
 					}
+					m.actionRunning = true
+					m.spinnerIdx = 0
 					m.promptMsg = "Wykonywanie: " + chosen.title + "..."
-					return m, runActionAsync(chosen, m)
+					return m, tea.Batch(runActionAsync(chosen, m), spinTickCmd())
 				}
 			}
 			return m, nil
@@ -1328,6 +1599,29 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c", "q", "f10":
 			saveConfig(m.cfgPath, m.cfg)
 			return m, tea.Quit
+		case "z":
+			m.zoomCycleCount++
+			if m.zoomCycleCount%4 == 0 {
+				m.zoomMode = 0
+				m.hiddenToShell = true
+				m.promptMsg = "Ukryto do powłoki (Ctrl+O lub kolejne 'z' wraca do action-mc)"
+				return m, tea.ExitAltScreen
+			}
+			m.zoomMode = (m.zoomMode + 1) % 3
+			leftW := m.width / 2
+			if m.zoomMode == 1 {
+				leftW = m.width - 2
+			}
+			m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+			switch m.zoomMode {
+			case 1:
+				m.promptMsg = "Powiększono LEWE okno ([z] = przełącz widok)"
+			case 2:
+				m.promptMsg = "Powiększono PRAWE okno ([z] = przełącz widok)"
+			default:
+				m.promptMsg = "Widok dwuokienny ([z] = powiększ okno)"
+			}
+			return m, nil
 		case "f9", "m", "enter":
 			m.menuOpen = true
 			m.promptMsg = "Menu otwarte: [←/→] kategoria, [↑/↓] akcja, [Enter] uruchom, [Esc] zamknij"
@@ -1422,12 +1716,18 @@ func renderProfilePopup(m model, paneW int) string {
 
 	var title string
 	var items []string
-	if m.profListKind == profActDNS {
+	switch m.profListKind {
+	case profActDNS:
 		title = " PROFILE DNS (POPUP) "
 		for _, p := range m.cfg.DNSProfiles {
 			items = append(items, fmt.Sprintf("%s (%s)", p.Name, strings.Join(p.Servers, ", ")))
 		}
-	} else {
+	case profActNM:
+		title = " PROFILE POŁĄCZEŃ (POPUP) "
+		for _, p := range m.nmProfilesCache {
+			items = append(items, fmt.Sprintf("%s [%s] (%s)", p.Name, p.Status, p.Type))
+		}
+	default:
 		title = " PROFILE UFW (POPUP) "
 		for _, p := range m.cfg.UFWProfiles {
 			items = append(items, fmt.Sprintf("%s (%s/%s)", p.Name, p.Incoming, p.Outgoing))
@@ -1473,6 +1773,25 @@ func renderProfilePopup(m model, paneW int) string {
 
 	if m.profMenuOpen && len(items) > 0 && m.profListIdx < len(items) {
 		subOpts := []string{"uruchom", "zmień", "skasuj"}
+		if m.profListKind == profActNM && m.profListIdx < len(m.nmProfilesCache) {
+			toggleLbl := "aktywuj"
+			if m.nmProfilesCache[m.profListIdx].Status == "Aktywne" {
+				toggleLbl = "wyłącz"
+			}
+			subOpts = []string{
+				"odśwież",
+				toggleLbl,
+				"szczegóły",
+				"przełącz autoconnect",
+				"duplikuj profil",
+				"eksportuj profil",
+				"+ wireguard (.conf)",
+				"+ openvpn (.ovpn)",
+				"+ ethernet (dhcp/static)",
+				"backup wszystkich",
+				"usuń",
+			}
+		}
 		rows = append(rows, lipgloss.NewStyle().
 			Bold(true).
 			Foreground(lipgloss.Color("0")).
@@ -1577,6 +1896,103 @@ func renderDropdownMenu(m model, paneW int) string {
 		Render(strings.Join(rows, "\n"))
 }
 
+// overlayAt composes fg block on top of bg block starting at (col, row) while preserving ANSI escape codes.
+func overlayAt(col, row int, fg, bg string) string {
+	bgLines := strings.Split(bg, "\n")
+	fgLines := strings.Split(fg, "\n")
+
+	takeVisualCols := func(s string, maxCols int, fromStart bool) string {
+		if maxCols <= 0 {
+			if fromStart {
+				return ""
+			}
+			return s
+		}
+		var out strings.Builder
+		vis := 0
+		inESC := false
+		for i := 0; i < len(s); i++ {
+			ch := s[i]
+			if inESC {
+				if !fromStart && vis >= maxCols {
+					out.WriteByte(ch)
+				}
+				if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') {
+					inESC = false
+				}
+				continue
+			}
+			if ch == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+				inESC = true
+				if !fromStart && vis >= maxCols {
+					out.WriteString("\x1b[")
+				}
+				i++
+				continue
+			}
+			r := []rune(s[i:])
+			if len(r) == 0 {
+				break
+			}
+			ru := r[0]
+			rLen := len(string(ru))
+			if fromStart {
+				if vis < maxCols {
+					out.WriteRune(ru)
+				}
+			} else {
+				if vis >= maxCols {
+					out.WriteRune(ru)
+				}
+			}
+			vis++
+			i += rLen - 1
+		}
+		return out.String()
+	}
+
+	fgVisualWidth := func(s string) int {
+		vis := 0
+		inESC := false
+		for i := 0; i < len(s); i++ {
+			ch := s[i]
+			if inESC {
+				if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') {
+					inESC = false
+				}
+				continue
+			}
+			if ch == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+				inESC = true
+				i++
+				continue
+			}
+			r := []rune(s[i:])
+			if len(r) == 0 {
+				break
+			}
+			ru := r[0]
+			vis++
+			i += len(string(ru)) - 1
+		}
+		return vis
+	}
+
+	for rIdx := 0; rIdx < len(fgLines); rIdx++ {
+		targetRow := row + rIdx
+		if targetRow < 0 || targetRow >= len(bgLines) {
+			continue
+		}
+		fgLine := fgLines[rIdx]
+		fgW := fgVisualWidth(fgLine)
+		bgLine := bgLines[targetRow]
+		leftPart := takeVisualCols(bgLine, col, true)
+		rightPart := takeVisualCols(bgLine, col+fgW, false)
+		bgLines[targetRow] = leftPart + fgLine + "\x1b[0m" + rightPart
+	}
+	return strings.Join(bgLines, "\n")
+}
+
 func (m model) View() string {
 	if m.hiddenToShell {
 		return ""
@@ -1627,9 +2043,14 @@ func (m model) View() string {
 	if leftW < 30 {
 		leftW = 30
 	}
-	rightW := w - leftW - 1
+	rightW := w - leftW - 2
 	if rightW < 30 {
 		rightW = 30
+	}
+	if m.zoomMode == 1 {
+		leftW = w - 2
+	} else if m.zoomMode == 2 {
+		rightW = w - 2
 	}
 
 	paneBoxH := workH - 2
@@ -1684,9 +2105,9 @@ func (m model) View() string {
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("2")).
 		Width(leftW).
-		MaxWidth(leftW).
+		MaxWidth(w).
 		Height(paneBoxH).
-		MaxHeight(paneBoxH+2).
+		MaxHeight(paneBoxH + 2).
 		Padding(0, 1).
 		Render(leftTitle + "\n" + leftViewport)
 
@@ -1695,46 +2116,38 @@ func (m model) View() string {
 		rightTextCols = 12
 	}
 	rightViewport := renderViewportWithScrollbar(m.lastActionOut, m.rightScroll, paneRows, rightTextCols)
+	rightHeader := "PRAWE OKNO: " + m.lastActionTitle
+	if m.actionRunning {
+		sp := spinnerFrames[m.spinnerIdx%len(spinnerFrames)]
+		rightHeader = fmt.Sprintf("PRAWE OKNO: [%s] Trwa akcja...", sp)
+	}
 	rightPanel := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("5")).
 		Width(rightW).
-		MaxWidth(rightW).
+		MaxWidth(w).
 		Height(paneBoxH).
-		MaxHeight(paneBoxH+2).
+		MaxHeight(paneBoxH + 2).
 		Padding(0, 1).
-		Render("PRAWE OKNO: " + m.lastActionTitle + "\n" + rightViewport)
+		Render(rightHeader + "\n" + rightViewport)
 
-	mainBody := lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, rightPanel)
+	var mainBody string
+	switch m.zoomMode {
+	case 1:
+		mainBody = leftPanel
+	case 2:
+		mainBody = rightPanel
+	default:
+		mainBody = lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, rightPanel)
+	}
 
+	_ = lipgloss.Height(mainBody)
 	if m.formKind == formNone && m.menuOpen {
 		dd := renderDropdownMenu(m, leftW)
-		ddLines := strings.Split(dd, "\n")
-		bodyLines := strings.Split(mainBody, "\n")
-		for i := 0; i < len(ddLines) && i < len(bodyLines); i++ {
-			bRunes := []rune(bodyLines[i])
-			dRunes := []rune(ddLines[i])
-			colStart := 2
-			if colStart+len(dRunes) < len(bRunes) {
-				copy(bRunes[colStart:colStart+len(dRunes)], dRunes)
-				bodyLines[i] = string(bRunes)
-			}
-		}
-		mainBody = strings.Join(bodyLines, "\n")
+		mainBody = overlayAt(2, 0, dd, mainBody)
 	} else if m.formKind == formNone && m.profListKind != profActNone {
 		pp := renderProfilePopup(m, leftW)
-		ppLines := strings.Split(pp, "\n")
-		bodyLines := strings.Split(mainBody, "\n")
-		for i := 0; i < len(ppLines) && i < len(bodyLines); i++ {
-			bRunes := []rune(bodyLines[i])
-			dRunes := []rune(ppLines[i])
-			colStart := 2
-			if colStart+len(dRunes) < len(bRunes) {
-				copy(bRunes[colStart:colStart+len(dRunes)], dRunes)
-				bodyLines[i] = string(bRunes)
-			}
-		}
-		mainBody = strings.Join(bodyLines, "\n")
+		mainBody = overlayAt(2, 0, pp, mainBody)
 	}
 
 	curChar := " "
@@ -1744,6 +2157,15 @@ func (m model) View() string {
 	cursorStyled := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2")).Render(curChar)
 	promptPrefix := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6")).Render("action-mc> ")
 
+	spinBadge := ""
+	if m.actionRunning {
+		sp := spinnerFrames[m.spinnerIdx%len(spinnerFrames)]
+		spinBadge = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("3")).Render(" ["+sp+"]") + " "
+	}
+	promptDisplay := m.promptMsg
+	if m.nmInputKind != nmInputNone {
+		promptDisplay = m.promptMsg + " [" + m.nmInputBuf + "]"
+	}
 	terminalBar := lipgloss.NewStyle().
 		Background(lipgloss.Color("0")).
 		Foreground(lipgloss.Color("15")).
@@ -1752,7 +2174,7 @@ func (m model) View() string {
 		Height(1).
 		MaxHeight(1).
 		Padding(0, 1).
-		Render(promptPrefix + m.promptMsg + " " + cursorStyled)
+		Render(promptPrefix + spinBadge + promptDisplay + " " + cursorStyled)
 
 	bottomBar := lipgloss.NewStyle().
 		Background(lipgloss.Color("7")).
@@ -1762,7 +2184,7 @@ func (m model) View() string {
 		Height(1).
 		MaxHeight(1).
 		Padding(0, 1).
-		Render(" Ctrl+O: ukryj/powłoka  F9/m/Enter: menu  ←→: kategoria  ↑↓: akcja/lewe  PgUp/PgDn: prawe  q/F10: wyjście ")
+		Render(" Ctrl+O: powłoka  z: powiększ/ukryj  F9/m: menu  ←→: kategoria  ↑↓: akcja/lewe  PgUp/PgDn: prawe  q/F10: wyjście ")
 
 	return topBar + "\n" + mainBody + "\n" + terminalBar + "\n" + bottomBar
 }
@@ -1774,3 +2196,4 @@ func main() {
 		os.Exit(1)
 	}
 }
+
