@@ -75,6 +75,8 @@ type tuiConfig struct {
 	EnabledBlocks map[blockID]bool `json:"enabled_blocks"`
 	DNSProfiles   []dnsProfile     `json:"dns_profiles"`
 	UFWProfiles   []ufwProfile     `json:"ufw_profiles"`
+	QuotaGiB      float64          `json:"quota_gib"`
+	CostPerGiB    float64          `json:"cost_per_gib"`
 }
 
 type actionDef struct {
@@ -137,6 +139,35 @@ type memMetrics struct {
 	swapTotal float64
 }
 
+type cpuSample struct {
+	total uint64
+	idle  uint64
+}
+
+type cpuMetrics struct {
+	all   float64
+	cores []float64
+}
+
+type netByteSample struct {
+	rx uint64
+	tx uint64
+}
+
+type netTrafficState struct {
+	prev        map[string]netByteSample
+	sessionStart time.Time
+	sessionBytes uint64
+	dayKey       string
+	dayRx        uint64
+	dayTx        uint64
+	monthKey     string
+	monthRx      uint64
+	monthTx      uint64
+	rxRate       float64
+	txRate       float64
+}
+
 type model struct {
 	width           int
 	height          int
@@ -162,6 +193,9 @@ type model struct {
 	editProfIdx     int
 	cfg             tuiConfig
 	cfgPath         string
+	prevCPUSamples  map[string]cpuSample
+	lastCPUMetrics  cpuMetrics
+	netState        netTrafficState
 	liveWidgetText  string
 	lastActionTitle string
 	lastActionOut   string
@@ -186,6 +220,14 @@ func configFilePath() string {
 		return "action-mc-tui.json"
 	}
 	return filepath.Join(home, ".config", "action-mc", "tui.json")
+}
+
+func trafficStateFilePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "action-mc-traffic.json"
+	}
+	return filepath.Join(home, ".config", "action-mc", "traffic.json")
 }
 
 func defaultDNSProfiles() []dnsProfile {
@@ -222,6 +264,8 @@ func loadConfig(path string) tuiConfig {
 		},
 		DNSProfiles: defaultDNSProfiles(),
 		UFWProfiles: defaultUFWProfiles(),
+		QuotaGiB:    37.3,
+		CostPerGiB:  1.07,
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -242,6 +286,12 @@ func loadConfig(path string) tuiConfig {
 		if len(loaded.UFWProfiles) > 0 {
 			cfg.UFWProfiles = loaded.UFWProfiles
 		}
+		if loaded.QuotaGiB > 0 {
+			cfg.QuotaGiB = loaded.QuotaGiB
+		}
+		if loaded.CostPerGiB > 0 {
+			cfg.CostPerGiB = loaded.CostPerGiB
+		}
 	}
 	return cfg
 }
@@ -251,6 +301,492 @@ func saveConfig(path string, cfg tuiConfig) {
 	if data, err := json.MarshalIndent(cfg, "", "  "); err == nil {
 		_ = os.WriteFile(path, data, 0o644)
 	}
+}
+
+type persistedTraffic struct {
+	DayKey   string `json:"day_key"`
+	DayRx    uint64 `json:"day_rx"`
+	DayTx    uint64 `json:"day_tx"`
+	MonthKey string `json:"month_key"`
+	MonthRx  uint64 `json:"month_rx"`
+	MonthTx  uint64 `json:"month_tx"`
+}
+
+func readProcNetDev() map[string]netByteSample {
+	res := make(map[string]netByteSample)
+	raw, err := os.ReadFile("/proc/net/dev")
+	if err != nil {
+		return res
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.Contains(line, ":") {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 2)
+		iface := strings.TrimSpace(parts[0])
+		if iface == "" || iface == "lo" {
+			continue
+		}
+		fields := strings.Fields(parts[1])
+		if len(fields) < 10 {
+			continue
+		}
+		rx, _ := strconv.ParseUint(fields[0], 10, 64)
+		tx, _ := strconv.ParseUint(fields[8], 10, 64)
+		res[iface] = netByteSample{rx: rx, tx: tx}
+	}
+	return res
+}
+
+func initNetTrafficState(now time.Time) netTrafficState {
+	dayKey := now.Format("2006-01-02")
+	monthKey := now.Format("2006-01")
+	st := netTrafficState{
+		prev:         readProcNetDev(),
+		sessionStart: now,
+		sessionBytes: 0,
+		dayKey:       dayKey,
+		monthKey:     monthKey,
+	}
+	pPath := trafficStateFilePath()
+	if data, err := os.ReadFile(pPath); err == nil {
+		var saved persistedTraffic
+		if json.Unmarshal(data, &saved) == nil {
+			if saved.DayKey == dayKey {
+				st.dayRx = saved.DayRx
+				st.dayTx = saved.DayTx
+			}
+			if saved.MonthKey == monthKey {
+				st.monthRx = saved.MonthRx
+				st.monthTx = saved.MonthTx
+			}
+		}
+	}
+	return st
+}
+
+func saveNetTrafficState(st netTrafficState) {
+	pPath := trafficStateFilePath()
+	_ = os.MkdirAll(filepath.Dir(pPath), 0o755)
+	saved := persistedTraffic{
+		DayKey:   st.dayKey,
+		DayRx:    st.dayRx,
+		DayTx:    st.dayTx,
+		MonthKey: st.monthKey,
+		MonthRx:  st.monthRx,
+		MonthTx:  st.monthTx,
+	}
+	if data, err := json.MarshalIndent(saved, "", "  "); err == nil {
+		_ = os.WriteFile(pPath, data, 0o644)
+	}
+}
+
+func updateNetTrafficState(st netTrafficState, now time.Time, dtSec float64) netTrafficState {
+	curr := readProcNetDev()
+	dayKey := now.Format("2006-01-02")
+	monthKey := now.Format("2006-01")
+
+	if st.dayKey != dayKey {
+		st.dayKey = dayKey
+		st.dayRx = 0
+		st.dayTx = 0
+	}
+	if st.monthKey != monthKey {
+		st.monthKey = monthKey
+		st.monthRx = 0
+		st.monthTx = 0
+	}
+
+	var dRxTotal, dTxTotal uint64
+	for iface, c := range curr {
+		p, ok := st.prev[iface]
+		if !ok {
+			continue
+		}
+		var dRx, dTx uint64
+		if c.rx >= p.rx {
+			dRx = c.rx - p.rx
+		} else {
+			dRx = c.rx
+		}
+		if c.tx >= p.tx {
+			dTx = c.tx - p.tx
+		} else {
+			dTx = c.tx
+		}
+		dRxTotal += dRx
+		dTxTotal += dTx
+	}
+
+	if dtSec > 0 {
+		st.rxRate = float64(dRxTotal) / dtSec
+		st.txRate = float64(dTxTotal) / dtSec
+	} else {
+		st.rxRate = 0
+		st.txRate = 0
+	}
+
+	st.sessionBytes += dRxTotal + dTxTotal
+	st.dayRx += dRxTotal
+	st.dayTx += dTxTotal
+	st.monthRx += dRxTotal
+	st.monthTx += dTxTotal
+	st.prev = curr
+
+	saveNetTrafficState(st)
+	return st
+}
+
+func formatBytesRate(bps float64) string {
+	if bps < 1024 {
+		return fmt.Sprintf("%.0f B/s", bps)
+	}
+	if bps < 1024*1024 {
+		return fmt.Sprintf("%.1f KB/s", bps/1024.0)
+	}
+	if bps < 1024*1024*1024 {
+		return fmt.Sprintf("%.1f MB/s", bps/(1024.0*1024.0))
+	}
+	return fmt.Sprintf("%.2f GB/s", bps/(1024.0*1024.0*1024.0))
+}
+
+func formatBytesHuman(b uint64) string {
+	f := float64(b)
+	const gib = 1024.0 * 1024.0 * 1024.0
+	const mib = 1024.0 * 1024.0
+	const kib = 1024.0
+	if f >= gib {
+		return fmt.Sprintf("%.1f GiB", f/gib)
+	}
+	if f >= mib {
+		return fmt.Sprintf("%.2f MB", f/mib)
+	}
+	if f >= kib {
+		return fmt.Sprintf("%.1f KB", f/kib)
+	}
+	return fmt.Sprintf("%d B", b)
+}
+
+func readPyBridgeJSON(filename string) map[string]interface{} {
+	res := map[string]interface{}{}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return res
+	}
+	p := filepath.Join(home, ".config", "vpn-country-indicator", filename)
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return res
+	}
+	var m map[string]interface{}
+	if json.Unmarshal(data, &m) == nil && m != nil {
+		return m
+	}
+	return res
+}
+
+func extractHotspotSSIDsFromPyConfig() []string {
+	var ssids []string
+	add := func(val string) {
+		t := strings.TrimSpace(val)
+		if t == "" {
+			return
+		}
+		for _, existing := range ssids {
+			if existing == t {
+				return
+			}
+		}
+		ssids = append(ssids, t)
+	}
+	for _, fname := range []string{"dashboard_net_cache.json", "config.json"} {
+		doc := readPyBridgeJSON(fname)
+		if rawList, ok := doc["hotspot_ssids"]; ok {
+			switch v := rawList.(type) {
+			case []interface{}:
+				for _, item := range v {
+					if s, ok2 := item.(string); ok2 {
+						add(s)
+					}
+				}
+			case string:
+				for _, part := range strings.Split(v, ",") {
+					add(part)
+				}
+			}
+		}
+		if single, ok := doc["hotspot_ssid"].(string); ok {
+			add(single)
+		}
+	}
+	return ssids
+}
+
+func detectActiveWiFiSSID() string {
+	out, err := execShell("nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null", 2)
+	if err == nil && strings.TrimSpace(out) != "" {
+		for _, line := range strings.Split(out, "\n") {
+			fields := nmSplitTerse(line)
+			if len(fields) >= 2 {
+				act := strings.ToLower(strings.TrimSpace(fields[0]))
+				if (act == "yes" || act == "tak") && strings.TrimSpace(fields[1]) != "" {
+					return strings.TrimSpace(fields[1])
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func detectHotspotName() string {
+	ssids := extractHotspotSSIDsFromPyConfig()
+	activeSSID := detectActiveWiFiSSID()
+	if activeSSID != "" {
+		for _, s := range ssids {
+			if s == activeSSID {
+				return fmt.Sprintf("%s (AKTYWNY)", activeSSID)
+			}
+		}
+	}
+	if len(ssids) > 0 {
+		return strings.Join(ssids, ", ")
+	}
+	out, err := execShell("nmcli -t -f ACTIVE,SSID,MODE dev wifi 2>/dev/null | grep '^yes:' | head -n 1", 2)
+	if err == nil && out != "" {
+		fields := nmSplitTerse(out)
+		if len(fields) >= 3 && strings.Contains(strings.ToLower(fields[2]), "ap") && fields[1] != "" {
+			return fields[1]
+		}
+	}
+	apOut, err2 := execShell("nmcli -t -f NAME,TYPE,DEVICE,STATE connection show --active 2>/dev/null | grep -i 'ap' | head -n 1", 2)
+	if err2 == nil && apOut != "" {
+		fields := nmSplitTerse(apOut)
+		if len(fields) > 0 && fields[0] != "" {
+			return fields[0]
+		}
+	}
+	return "brak"
+}
+
+func isValidIPAddress(tok string) bool {
+	cleaned := strings.Trim(tok, ",;()[]{}:")
+	if cleaned == "" {
+		return false
+	}
+	parts := strings.Split(cleaned, ".")
+	if len(parts) == 4 {
+		for _, p := range parts {
+			if len(p) == 0 || len(p) > 3 {
+				return false
+			}
+			v, err := strconv.Atoi(p)
+			if err != nil || v < 0 || v > 255 {
+				return false
+			}
+		}
+		return true
+	}
+	if strings.Contains(cleaned, ":") && len(cleaned) >= 3 {
+		return true
+	}
+	return false
+}
+
+func detectDNSInfo() string {
+	var servers []string
+	addServer := func(ip string) {
+		t := strings.TrimSpace(strings.Trim(ip, ",;()[]{}:"))
+		if !isValidIPAddress(t) {
+			return
+		}
+		for _, s := range servers {
+			if s == t {
+				return
+			}
+		}
+		servers = append(servers, t)
+	}
+
+	for _, pathStr := range []string{"/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"} {
+		data, err := os.ReadFile(pathStr)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			fields := strings.Fields(strings.TrimSpace(line))
+			if len(fields) >= 2 && fields[0] == "nameserver" {
+				addServer(fields[1])
+			}
+		}
+		if len(servers) > 0 {
+			break
+		}
+	}
+
+	if len(servers) == 0 {
+		out, err := execShell("resolvectl dns 2>/dev/null | grep -v '^Global:'", 2)
+		if err == nil && strings.TrimSpace(out) != "" {
+			for _, line := range strings.Split(out, "\n") {
+				idx := strings.Index(line, ":")
+				if idx < 0 || idx+1 >= len(line) {
+					continue
+				}
+				for _, tok := range strings.Fields(line[idx+1:]) {
+					addServer(tok)
+				}
+			}
+		}
+	}
+
+	var filtered []string
+	for _, s := range servers {
+		if s != "127.0.0.53" {
+			filtered = append(filtered, s)
+		}
+	}
+	if len(filtered) > 0 {
+		servers = filtered
+	}
+
+	var profileName string
+	for _, fname := range []string{"config.json", "dashboard_net_cache.json"} {
+		doc := readPyBridgeJSON(fname)
+		for _, k := range []string{"dns_profile", "dns"} {
+			if v, ok := doc[k].(string); ok && strings.TrimSpace(v) != "" {
+				profileName = strings.TrimSpace(v)
+				break
+			}
+		}
+		if profileName != "" {
+			break
+		}
+	}
+
+	srvStr := "brak"
+	if len(servers) > 0 {
+		limit := len(servers)
+		if limit > 3 {
+			limit = 3
+		}
+		srvStr = strings.Join(servers[:limit], ", ")
+	}
+
+	if profileName != "" && len(servers) > 0 {
+		return fmt.Sprintf("%s (%s)", profileName, srvStr)
+	}
+	if profileName != "" {
+		return profileName
+	}
+	vpnActive := detectActiveVPNName() != ""
+	if vpnActive {
+		return fmt.Sprintf("VPN (%s)", srvStr)
+	}
+	return srvStr
+}
+
+func detectUFWProfileAndState(cfg tuiConfig) string {
+	enabled := false
+	if data, err := os.ReadFile("/etc/ufw/ufw.conf"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			low := strings.ToLower(strings.TrimSpace(line))
+			if strings.HasPrefix(low, "enabled=") {
+				val := strings.TrimSpace(strings.TrimPrefix(low, "enabled="))
+				enabled = (val == "yes" || val == "true" || val == "1")
+				break
+			}
+		}
+	}
+	stateLbl := "OFF"
+	if enabled {
+		stateLbl = "ON"
+	}
+
+	var profName string
+	for _, fname := range []string{"config.json", "dashboard_net_cache.json"} {
+		doc := readPyBridgeJSON(fname)
+		for _, k := range []string{"ufw_profile", "ufw", "firewall"} {
+			if v, ok := doc[k].(string); ok && strings.TrimSpace(v) != "" {
+				profName = strings.TrimSpace(v)
+				break
+			}
+		}
+		if profName != "" {
+			break
+		}
+	}
+
+	if profName == "" {
+		inc := ""
+		outp := ""
+		verbose, err := execShell("LC_ALL=C ufw status verbose 2>/dev/null | grep -i '^Default:' | head -n 1", 2)
+		if err == nil && verbose != "" {
+			low := strings.ToLower(verbose)
+			if strings.Contains(low, "deny (incoming)") {
+				inc = "deny"
+			} else if strings.Contains(low, "allow (incoming)") {
+				inc = "allow"
+			} else if strings.Contains(low, "reject (incoming)") {
+				inc = "reject"
+			}
+			if strings.Contains(low, "allow (outgoing)") {
+				outp = "allow"
+			} else if strings.Contains(low, "deny (outgoing)") {
+				outp = "deny"
+			} else if strings.Contains(low, "reject (outgoing)") {
+				outp = "reject"
+			}
+		}
+		profName = "Domyślny"
+		if inc != "" && outp != "" {
+			for _, p := range cfg.UFWProfiles {
+				if strings.EqualFold(p.Incoming, inc) && strings.EqualFold(p.Outgoing, outp) {
+					profName = p.Name
+					break
+				}
+			}
+			if profName == "Domyślny" {
+				profName = inc + "/" + outp
+			}
+		}
+	}
+
+	return fmt.Sprintf("%s (%s)", profName, stateLbl)
+}
+
+func detectActiveVPNName() string {
+	out, err := execShell("nmcli -t -f NAME,TYPE connection show --active 2>/dev/null", 2)
+	if err != nil || strings.TrimSpace(out) == "" {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := nmSplitTerse(line)
+		if len(fields) >= 2 && (fields[1] == "vpn" || fields[1] == "wireguard") && fields[0] != "" {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+func detectKillSwitchUFWState() string {
+	for _, fname := range []string{"config.json", "dashboard_net_cache.json"} {
+		doc := readPyBridgeJSON(fname)
+		if rawVal, ok := doc["vpn_killswitch_enabled"]; ok {
+			if b, isBool := rawVal.(bool); isBool {
+				if b {
+					return "ENABLED"
+				}
+				return "DISABLED"
+			}
+		}
+	}
+	out, err := execShell("LC_ALL=C ufw status 2>/dev/null", 2)
+	if err != nil || strings.TrimSpace(out) == "" {
+		return "DISABLED"
+	}
+	if strings.Contains(out, "wg-killswitch-tunnel") || strings.Contains(out, "wg-killswitch-endpoint") {
+		return "ENABLED"
+	}
+	return "DISABLED"
 }
 
 func execShell(command string, timeoutSec int) (string, error) {
@@ -272,49 +808,71 @@ func hasBin(name string) bool {
 	return err == nil
 }
 
-func readCPUUsagePct() float64 {
-	readStat := func() (total uint64, idle uint64) {
-		raw, err := os.ReadFile("/proc/stat")
-		if err != nil {
-			return 0, 0
+func readAllCPUSamples() map[string]cpuSample {
+	samples := make(map[string]cpuSample)
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return samples
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "cpu") {
+			continue
 		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.HasPrefix(line, "cpu ") {
-				fields := strings.Fields(line)[1:]
-				var vals []uint64
-				for _, f := range fields {
-					v, _ := strconv.ParseUint(f, 10, 64)
-					vals = append(vals, v)
-					total += v
-				}
-				if len(vals) > 3 {
-					idle = vals[3]
-				}
-				if len(vals) > 4 {
-					idle += vals[4]
-				}
-				return total, idle
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		name := fields[0] // "cpu", "cpu0", "cpu1", ...
+		var total, idle uint64
+		for i, f := range fields[1:] {
+			v, _ := strconv.ParseUint(f, 10, 64)
+			total += v
+			if i == 3 || i == 4 { // idle + iowait
+				idle += v
 			}
 		}
-		return 0, 0
+		samples[name] = cpuSample{total: total, idle: idle}
+	}
+	return samples
+}
+
+func computeCPUMetrics(prev, curr map[string]cpuSample) cpuMetrics {
+	calcPct := func(p, c cpuSample) float64 {
+		dt := float64(c.total - p.total)
+		di := float64(c.idle - p.idle)
+		if dt <= 0 {
+			return 0
+		}
+		used := (dt - di) / dt * 100.0
+		if used < 0 {
+			return 0
+		}
+		if used > 100 {
+			return 100
+		}
+		return used
 	}
 
-	t1, i1 := readStat()
-	time.Sleep(120 * time.Millisecond)
-	t2, i2 := readStat()
-	dt := float64(t2 - t1)
-	di := float64(i2 - i1)
-	if dt <= 0 {
-		return 0
+	var res cpuMetrics
+	if cAll, ok := curr["cpu"]; ok {
+		if pAll, ok2 := prev["cpu"]; ok2 {
+			res.all = calcPct(pAll, cAll)
+		}
 	}
-	used := (dt - di) / dt * 100.0
-	if used < 0 {
-		return 0
+
+	for i := 0; ; i++ {
+		key := fmt.Sprintf("cpu%d", i)
+		cCore, ok := curr[key]
+		if !ok {
+			break
+		}
+		pct := 0.0
+		if pCore, ok2 := prev[key]; ok2 {
+			pct = calcPct(pCore, cCore)
+		}
+		res.cores = append(res.cores, pct)
 	}
-	if used > 100 {
-		return 100
-	}
-	return used
+	return res
 }
 
 func readMemMetrics() memMetrics {
@@ -400,9 +958,9 @@ func renderASCIIBar(pct float64, width int) string {
 	pctText := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(col).
-		Render(fmt.Sprintf(" %5.1f%%", pct))
+		Render(fmt.Sprintf("%5.1f%% ", pct))
 
-	return "[" + barFilled + barEmpty + "]" + pctText
+	return pctText + "[" + barFilled + barEmpty + "]"
 }
 
 func colorizeLabel(text string, col lipgloss.Color, bold bool) string {
@@ -413,7 +971,7 @@ func colorizeLabel(text string, col lipgloss.Color, bold bool) string {
 	return st.Render(text)
 }
 
-func buildLiveWidgetText(cfg tuiConfig, barWidth int) string {
+func buildLiveWidgetText(cfg tuiConfig, barWidth int, cpuM cpuMetrics, netSt netTrafficState, now time.Time) string {
 	var sections []string
 
 	for _, b := range allBlocksOrder {
@@ -429,10 +987,18 @@ func buildLiveWidgetText(cfg tuiConfig, barWidth int) string {
 			sections = append(sections, sec)
 
 		case blockCPU:
-			pct := readCPUUsagePct()
-			head := colorizeLabel("[CPU]  ", lipgloss.Color("3"), true) +
-				renderASCIIBar(pct, barWidth)
-			sections = append(sections, head)
+			var cpuLines []string
+			allLine := colorizeLabel("ALL    ", lipgloss.Color("3"), true) +
+				renderASCIIBar(cpuM.all, barWidth)
+			cpuLines = append(cpuLines, allLine)
+
+			for i, corePct := range cpuM.cores {
+				lbl := fmt.Sprintf("CPU%-4d", i)
+				coreLine := colorizeLabel(lbl, lipgloss.Color("6"), true) +
+					renderASCIIBar(corePct, barWidth)
+				cpuLines = append(cpuLines, coreLine)
+			}
+			sections = append(sections, strings.Join(cpuLines, "\n"))
 
 		case blockRAM:
 			m := readMemMetrics()
@@ -467,11 +1033,37 @@ func buildLiveWidgetText(cfg tuiConfig, barWidth int) string {
 			sections = append(sections, sec)
 
 		case blockNet:
-			ufwSt, _ := execShell(`grep -i '^ENABLED=' /etc/ufw/ufw.conf 2>/dev/null | head -n 1 || echo 'UFW=n/a'`, 2)
-			ifaces, _ := execShell(`ip -br addr show scope global 2>/dev/null | awk '{print $1 ":" $3}' | tr '\n' ' ' | sed 's/ $//'`, 2)
-			sec := colorizeLabel("[Sieć] ", lipgloss.Color("4"), true) +
-				colorizeLabel(fmt.Sprintf("%s | %s", strings.TrimSpace(ufwSt), ifaces), lipgloss.Color("7"), false)
-			sections = append(sections, sec)
+			const gib = 1024.0 * 1024.0 * 1024.0
+			monthTotal := netSt.monthRx + netSt.monthTx
+			monthGiB := float64(monthTotal) / gib
+			quotaPct := 0.0
+			if cfg.QuotaGiB > 0 {
+				quotaPct = (monthGiB / cfg.QuotaGiB) * 100.0
+			}
+			hotspot := detectHotspotName()
+			dnsInfo := detectDNSInfo()
+			ufwInfo := detectUFWProfileAndState(cfg)
+			vpnName := detectActiveVPNName()
+			if vpnName == "" {
+				vpnName = "brak"
+			}
+			ksState := detectKillSwitchUFWState()
+
+			var netLines []string
+			netLines = append(netLines, colorizeLabel("Network — Traffic & Usage", lipgloss.Color("3"), true))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("Traffic: ↓ %s | ↑ %s", formatBytesRate(netSt.rxRate), formatBytesRate(netSt.txRate)), lipgloss.Color("4"), false))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("Session: %s (%s)", formatBytesHuman(netSt.sessionBytes), netSt.sessionStart.Format("2006-01-02 15:04:05")), lipgloss.Color("4"), false))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("Time: %s", now.Format("2006-01-02 15:04:05")), lipgloss.Color("4"), false))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("Day: %s (↓%s ↑%s)", formatBytesHuman(netSt.dayRx+netSt.dayTx), formatBytesHuman(netSt.dayRx), formatBytesHuman(netSt.dayTx)), lipgloss.Color("4"), false))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("Month: %.1f GiB (↓%.1f GiB ↑%.1f GiB)", monthGiB, float64(netSt.monthRx)/gib, float64(netSt.monthTx)/gib), lipgloss.Color("4"), false))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("Monthly quota: %.1f GiB/%.1f GiB (%.0f%%)", monthGiB, cfg.QuotaGiB, quotaPct), lipgloss.Color("4"), false))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("Hotspot: %s", hotspot), lipgloss.Color("4"), false))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("DNS: %s", dnsInfo), lipgloss.Color("4"), false))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("UFW: %s", ufwInfo), lipgloss.Color("4"), false))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("VPN: %s", vpnName), lipgloss.Color("4"), false))
+			netLines = append(netLines, colorizeLabel(fmt.Sprintf("Kill switch (UFW): %s", ksState), lipgloss.Color("4"), false))
+
+			sections = append(sections, strings.Join(netLines, "\n"))
 
 		case blockSecurity:
 			reb := "NIE"
@@ -530,8 +1122,282 @@ func applyUFWProfile(p ufwProfile) (string, error) {
 	return execShell(cmd, 20)
 }
 
+func inspectActiveWiFiParams() (string, error) {
+	devOut, err := execShell("nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null", 8)
+	if err != nil && strings.TrimSpace(devOut) == "" {
+		return "Nie znaleziono aktywnego połączenia Wi-Fi.", fmt.Errorf("brak połączenia Wi-Fi")
+	}
+
+	var iface string
+	for _, line := range strings.Split(devOut, "\n") {
+		parts := strings.Split(line, ":")
+		if len(parts) >= 3 && strings.TrimSpace(parts[1]) == "wifi" && strings.Contains(parts[2], "connected") {
+			iface = strings.TrimSpace(parts[0])
+			break
+		}
+	}
+	if iface == "" {
+		return "Nie znaleziono aktywnego połączenia Wi-Fi.", fmt.Errorf("brak aktywnego interfejsu Wi-Fi")
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Interfejs: %s\n", iface)
+
+	profCmd := fmt.Sprintf("nmcli -g GENERAL.CONNECTION device show %s 2>/dev/null", iface)
+	profOut, _ := execShell(profCmd, 8)
+	profile := strings.TrimSpace(profOut)
+	if profile != "" {
+		fmt.Fprintf(&b, "Profil połączenia: %s\n", profile)
+		secCmd := fmt.Sprintf("nmcli -g 802-11-wireless-security.key-mgmt connection show %q 2>/dev/null", profile)
+		secOut, _ := execShell(secCmd, 8)
+		secVal := strings.TrimSpace(secOut)
+		if secVal == "" {
+			secVal = "brak danych"
+		}
+		fmt.Fprintf(&b, "Zabezpieczenie profilu: %s\n", secVal)
+	} else {
+		b.WriteString("Profil połączenia: nie udało się odczytać\n")
+	}
+
+	linkCmd := fmt.Sprintf("iw dev %s link 2>/dev/null", iface)
+	linkOut, linkErr := execShell(linkCmd, 8)
+	if linkErr != nil && strings.TrimSpace(linkOut) == "" {
+		b.WriteString("\nNie udało się odczytać danych z iw.\n")
+		return strings.TrimSpace(b.String()), nil
+	}
+
+	b.WriteString("\nParametry Wi-Fi:\n")
+	var freqVal int
+	for _, line := range strings.Split(linkOut, "\n") {
+		trimmed := strings.TrimSpace(line)
+		low := strings.ToLower(trimmed)
+		if strings.Contains(low, "ssid:") || strings.Contains(low, "freq:") || strings.Contains(low, "signal:") || strings.Contains(low, "tx bitrate:") {
+			fmt.Fprintf(&b, "  %s\n", trimmed)
+		}
+		if strings.Contains(low, "freq:") {
+			for _, tok := range strings.Fields(trimmed) {
+				numStr := strings.TrimRight(tok, ".,")
+				if v, pErr := strconv.Atoi(numStr); pErr == nil && v > 0 {
+					freqVal = v
+					break
+				}
+			}
+		}
+	}
+
+	if freqVal > 0 {
+		switch {
+		case freqVal >= 2400 && freqVal < 2500:
+			b.WriteString("  Pasmo: 2,4 GHz\n")
+		case freqVal >= 5000 && freqVal < 5900:
+			b.WriteString("  Pasmo: 5 GHz\n")
+		default:
+			b.WriteString("  Pasmo: inne lub nieustalone\n")
+		}
+	}
+
+	return strings.TrimSpace(b.String()), nil
+}
+
+func readSysDMIVal(name string) string {
+	p := filepath.Join("/sys/devices/virtual/dmi/id", name)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func inspectMotherboardAndBIOS() (string, error) {
+	var b strings.Builder
+	fields := []struct {
+		label string
+		dmi   string
+	}{
+		{"Producent sprzętu", "sys_vendor"},
+		{"Model / Produkt", "product_name"},
+		{"Wersja produktu", "product_version"},
+		{"Płyta główna (producent)", "board_vendor"},
+		{"Płyta główna (model)", "board_name"},
+		{"Płyta główna (wersja)", "board_version"},
+		{"BIOS / Firmware (producent)", "bios_vendor"},
+		{"BIOS / Firmware (wersja)", "bios_version"},
+		{"BIOS / Firmware (data)", "bios_date"},
+		{"Obudowa (typ)", "chassis_type"},
+	}
+
+	b.WriteString("=== Płyta główna i BIOS / UEFI ===\n")
+	foundAny := false
+	for _, f := range fields {
+		v := readSysDMIVal(f.dmi)
+		if v != "" {
+			foundAny = true
+			fmt.Fprintf(&b, "%-28s %s\n", f.label+":", v)
+		}
+	}
+	if !foundAny {
+		dmiOut, _ := execShell("pkexec dmidecode -t baseboard,bios 2>/dev/null || dmidecode -t baseboard,bios 2>/dev/null || true", 10)
+		if strings.TrimSpace(dmiOut) != "" {
+			b.WriteString(dmiOut + "\n")
+		} else {
+			b.WriteString("Brak odczytu danych DMI/SMBIOS w /sys oraz dmidecode.\n")
+		}
+	}
+	return strings.TrimSpace(b.String()), nil
+}
+
+func inspectSensorsAndThermals() (string, error) {
+	var b strings.Builder
+	b.WriteString("=== Czujniki i temperatury ===\n")
+
+	if hasBin("sensors") {
+		sOut, err := execShell("sensors 2>/dev/null", 6)
+		if strings.TrimSpace(sOut) != "" {
+			b.WriteString(sOut + "\n")
+			if err == nil {
+				return strings.TrimSpace(b.String()), nil
+			}
+		}
+	}
+
+	zones, _ := filepath.Glob("/sys/class/thermal/thermal_zone*")
+	if len(zones) == 0 {
+		return "Brak narzędzia 'sensors' oraz stref termicznych w /sys/class/thermal.", nil
+	}
+	for _, z := range zones {
+		tTypeBytes, _ := os.ReadFile(filepath.Join(z, "type"))
+		tempBytes, _ := os.ReadFile(filepath.Join(z, "temp"))
+		tType := strings.TrimSpace(string(tTypeBytes))
+		if tType == "" {
+			tType = filepath.Base(z)
+		}
+		rawTemp := strings.TrimSpace(string(tempBytes))
+		if milli, err := strconv.ParseFloat(rawTemp, 64); err == nil {
+			fmt.Fprintf(&b, "%-24s %.1f °C\n", tType+":", milli/1000.0)
+		} else if rawTemp != "" {
+			fmt.Fprintf(&b, "%-24s %s\n", tType+":", rawTemp)
+		}
+	}
+	return strings.TrimSpace(b.String()), nil
+}
+
+func inspectPCIHardware() (string, error) {
+	if hasBin("lspci") {
+		out, err := execShell("lspci -nnk 2>/dev/null | grep -E '^[0-9a-fA-F]{2}:|Kernel driver in use:|Kernel modules:' | head -n 90", 8)
+		if strings.TrimSpace(out) != "" {
+			return "=== Urządzenia PCI / GPU / Sterowniki ===\n" + out, err
+		}
+	}
+	return execShell("ls -la /sys/bus/pci/devices 2>/dev/null || echo 'Brak narzędzia lspci'", 5)
+}
+
+func inspectUSBHardware() (string, error) {
+	if hasBin("lsusb") {
+		out, err := execShell("lsusb -t 2>/dev/null; echo '---'; lsusb 2>/dev/null", 6)
+		if strings.TrimSpace(out) != "" {
+			return "=== Urządzenia USB ===\n" + out, err
+		}
+	}
+	return execShell(`for d in /sys/bus/usb/devices/*; do [ -f "$d/product" ] && echo "$(basename "$d"): $(cat "$d/manufacturer" 2>/dev/null) $(cat "$d/product")"; done`, 5)
+}
+
+func inspectStorageAndPartitions() (string, error) {
+	out, err := execShell("lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL 2>/dev/null || df -h", 6)
+	if strings.TrimSpace(out) == "" {
+		return "Brak danych o dyskach.", err
+	}
+	return "=== Dyski blokowe i partycje ===\n" + out, err
+}
+
+func generateHardwareReport() (string, error) {
+	now := time.Now()
+	cfgDir := filepath.Dir(configFilePath())
+	_ = os.MkdirAll(cfgDir, 0o755)
+	reportPath := filepath.Join(cfgDir, fmt.Sprintf("hw-report-%s.txt", now.Format("20060102-150405")))
+
+	var rep strings.Builder
+	fmt.Fprintf(&rep, "RAPORT SPRZĘTOWY (HARDINFO / ACTION-MC)\n")
+	fmt.Fprintf(&rep, "Data wygenerowania: %s\n", now.Format("2006-01-02 15:04:05"))
+	fmt.Fprintf(&rep, "============================================================\n\n")
+
+	sections := []struct {
+		title string
+		fn    func() (string, error)
+	}{
+		{"SYSTEM I JĄDRO", func() (string, error) {
+			return execShell("hostnamectl 2>/dev/null || uname -a; echo '---'; uptime", 5)
+		}},
+		{"PŁYTA GŁÓWNA I BIOS", inspectMotherboardAndBIOS},
+		{"PROCESOR (CPU)", func() (string, error) {
+			return execShell(`lscpu | grep -E 'Model name|Architecture|CPU\(s\)|Thread|Core|Socket|MHz|cache' || head -n 30 /proc/cpuinfo`, 5)
+		}},
+		{"PAMIĘĆ RAM I SWAP", func() (string, error) {
+			return execShell("free -h; echo '---'; cat /proc/swaps", 5)
+		}},
+		{"CZUJNIKI I TEMPERATURY", inspectSensorsAndThermals},
+		{"SPRZĘT PCI / GPU", inspectPCIHardware},
+		{"URZĄDZENIA USB", inspectUSBHardware},
+		{"DYSKI I PARTYCJE", inspectStorageAndPartitions},
+	}
+
+	for _, s := range sections {
+		out, err := s.fn()
+		fmt.Fprintf(&rep, "[%s]\n", s.title)
+		if strings.TrimSpace(out) != "" {
+			rep.WriteString(out + "\n")
+		}
+		if err != nil {
+			fmt.Fprintf(&rep, "(uwaga: %v)\n", err)
+		}
+		rep.WriteString("\n------------------------------------------------------------\n\n")
+	}
+
+	content := strings.TrimSpace(rep.String()) + "\n"
+	if wErr := os.WriteFile(reportPath, []byte(content), 0o644); wErr != nil {
+		return content, fmt.Errorf("nie udało się zapisać raportu %s: %w", reportPath, wErr)
+	}
+
+	return fmt.Sprintf("Zapisano raport sprzętowy do pliku:\n%s\n\n%s", reportPath, content), nil
+}
+
 func buildMenus(cfg tuiConfig) []menuCategory {
 	var sysActions = []actionDef{
+		{
+			id: "hw_mb_bios", title: "Płyta główna i BIOS", description: "Producent, model płyty/sprzętu oraz wersja/data BIOS/UEFI",
+			run: func(_ *model) (string, error) {
+				return inspectMotherboardAndBIOS()
+			},
+		},
+		{
+			id: "hw_sensors", title: "Temperatury i czujniki", description: "Odczyt z sensors lub stref termicznych /sys/class/thermal",
+			run: func(_ *model) (string, error) {
+				return inspectSensorsAndThermals()
+			},
+		},
+		{
+			id: "hw_pci", title: "Sprzęt PCI / GPU", description: "Urządzenia PCI/GPU i przypisane sterowniki jądra (lspci)",
+			run: func(_ *model) (string, error) {
+				return inspectPCIHardware()
+			},
+		},
+		{
+			id: "hw_usb", title: "Urządzenia USB", description: "Drzewo i lista podłączonych urządzeń USB (lsusb)",
+			run: func(_ *model) (string, error) {
+				return inspectUSBHardware()
+			},
+		},
+		{
+			id: "hw_storage", title: "Dyski i partycje", description: "Nośniki, rozmiary, systemy plików, montowania i modele (lsblk)",
+			run: func(_ *model) (string, error) {
+				return inspectStorageAndPartitions()
+			},
+		},
+		{
+			id: "hw_report", title: "Generuj raport hardware (.txt)", description: "Zapisuje pełny raport sprzętowy do pliku i pokazuje podgląd",
+			run: func(_ *model) (string, error) {
+				return generateHardwareReport()
+			},
+		},
 		{
 			id: "sys_info", title: "Informacje o systemie", description: "Host, jądro, uptime + zalogowani użytkownicy (who)",
 			run: func(_ *model) (string, error) {
@@ -582,6 +1448,12 @@ who -a 2>/dev/null || who`
 	}
 
 	var netActions = []actionDef{
+		{
+			id: "wifi_params", title: "Parametry połączenia Wi-Fi", description: "Interfejs, profil NM, zabezpieczenia, pasmo (2,4/5 GHz) i link iw",
+			run: func(_ *model) (string, error) {
+				return inspectActiveWiFiParams()
+			},
+		},
 		{
 			id: "net_status", title: "Status sieci i interfejsów", description: "Adresy IP, trasy, połączenia NM",
 			run: func(_ *model) (string, error) {
@@ -774,22 +1646,28 @@ sigtool --info /var/lib/clamav/daily.cvd /var/lib/clamav/daily.cld 2>/dev/null |
 	}
 }
 
+const fixedBarWidth = 14
+
 func computeBarWidth(paneWidth int) int {
-	barW := paneWidth - 24
-	if barW < 8 {
-		barW = 8
-	}
-	if barW > 24 {
-		barW = 24
-	}
-	return barW
+	_ = paneWidth
+	return fixedBarWidth
 }
 
 func initialModel() model {
 	cfgPath := configFilePath()
 	cfg := loadConfig(cfgPath)
+	saveConfig(cfgPath, cfg)
 	menus := buildMenus(cfg)
 	paneW := 56
+
+	now := time.Now()
+	netSt := initNetTrafficState(now)
+
+	prevCPU := readAllCPUSamples()
+	time.Sleep(80 * time.Millisecond)
+	currCPU := readAllCPUSamples()
+	cpuM := computeCPUMetrics(prevCPU, currCPU)
+
 	return model{
 		width:           120,
 		height:          32,
@@ -800,7 +1678,10 @@ func initialModel() model {
 		setIdx:          0,
 		cfg:             cfg,
 		cfgPath:         cfgPath,
-		liveWidgetText:  buildLiveWidgetText(cfg, computeBarWidth(paneW)),
+		prevCPUSamples:  currCPU,
+		lastCPUMetrics:  cpuM,
+		netState:        netSt,
+		liveWidgetText:  buildLiveWidgetText(cfg, computeBarWidth(paneW), cpuM, netSt, now),
 		lastActionTitle: "Brak wykonanej akcji",
 		lastActionOut:   "Masz dwa duże okna robocze poniżej górnego paska menu.\nNaciśnij [F9] lub [m], aby otworzyć rozwijane menu jak w Midnight Commanderze.\n[← / →] zmienia zakładkę menu, [↑ / ↓] wybiera pozycję, [Enter] uruchamia.",
 		promptMsg:       "Gotowy ([F9 / m] = menu)",
@@ -835,6 +1716,92 @@ func runActionAsync(act actionDef, mCopy model) tea.Cmd {
 	}
 }
 
+type ansiToken struct {
+	seq  string
+	rune rune
+	isES bool
+}
+
+func tokenizeANSI(s string) []ansiToken {
+	var tokens []ansiToken
+	inESC := false
+	var escBuf strings.Builder
+	for i := 0; i < len(s); {
+		if inESC {
+			b := s[i]
+			escBuf.WriteByte(b)
+			i++
+			if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+				tokens = append(tokens, ansiToken{seq: escBuf.String(), isES: true})
+				escBuf.Reset()
+				inESC = false
+			}
+			continue
+		}
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			inESC = true
+			escBuf.Reset()
+			escBuf.WriteString("\x1b[")
+			i += 2
+			continue
+		}
+		runes := []rune(s[i:])
+		if len(runes) == 0 {
+			break
+		}
+		r := runes[0]
+		tokens = append(tokens, ansiToken{rune: r, isES: false})
+		i += len(string(r))
+	}
+	if inESC && escBuf.Len() > 0 {
+		tokens = append(tokens, ansiToken{seq: escBuf.String(), isES: true})
+	}
+	return tokens
+}
+
+func renderTokensSlice(tokens []ansiToken, startVis int, maxVis int) (string, int) {
+	var out strings.Builder
+	visIdx := 0
+	emittedVis := 0
+	activeSeqs := ""
+	for _, tok := range tokens {
+		if tok.isES {
+			if visIdx < startVis {
+				if tok.seq == "\x1b[0m" || tok.seq == "\x1b[m" {
+					activeSeqs = ""
+				} else {
+					activeSeqs += tok.seq
+				}
+			} else if emittedVis < maxVis {
+				out.WriteString(tok.seq)
+			}
+			continue
+		}
+		if visIdx >= startVis && emittedVis < maxVis {
+			if emittedVis == 0 && activeSeqs != "" {
+				out.WriteString(activeSeqs)
+			}
+			out.WriteRune(tok.rune)
+			emittedVis++
+		}
+		visIdx++
+	}
+	if emittedVis > 0 && strings.Contains(out.String(), "\x1b[") {
+		out.WriteString("\x1b[0m")
+	}
+	return out.String(), emittedVis
+}
+
+func visualWidthANSI(s string) int {
+	w := 0
+	for _, tok := range tokenizeANSI(s) {
+		if !tok.isES {
+			w++
+		}
+	}
+	return w
+}
+
 func wrapAndFlattenLines(text string, maxCols int) []string {
 	if maxCols < 8 {
 		maxCols = 8
@@ -842,16 +1809,32 @@ func wrapAndFlattenLines(text string, maxCols int) []string {
 	rawLines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	var out []string
 	for _, rl := range rawLines {
-		runes := []rune(rl)
-		if len(runes) == 0 {
-			out = append(out, "")
+		tokens := tokenizeANSI(rl)
+		visLen := 0
+		for _, t := range tokens {
+			if !t.isES {
+				visLen++
+			}
+		}
+		if visLen == 0 {
+			var escOnly strings.Builder
+			for _, t := range tokens {
+				if t.isES {
+					escOnly.WriteString(t.seq)
+				}
+			}
+			out = append(out, escOnly.String())
 			continue
 		}
-		for len(runes) > maxCols {
-			out = append(out, string(runes[:maxCols]))
-			runes = runes[maxCols:]
+		pos := 0
+		for pos < visLen {
+			chunk, n := renderTokensSlice(tokens, pos, maxCols)
+			out = append(out, chunk)
+			if n <= 0 {
+				break
+			}
+			pos += n
 		}
-		out = append(out, string(runes))
 	}
 	return out
 }
@@ -906,13 +1889,10 @@ func renderViewportWithScrollbar(text string, offset int, visibleRows int, textC
 		if r < len(slice) {
 			lineText = slice[r]
 		}
-		runes := []rune(lineText)
-		if len(runes) > textCols {
-			runes = runes[:textCols]
-		}
-		padded := string(runes)
-		if len(runes) < textCols {
-			padded += strings.Repeat(" ", textCols-len(runes))
+		clipped, visW := renderTokensSlice(tokenizeANSI(lineText), 0, textCols)
+		padded := clipped
+		if visW < textCols {
+			padded += strings.Repeat(" ", textCols-visW)
 		}
 
 		sbChar := " "
@@ -1435,13 +2415,20 @@ func (m model) handleNMInputKey(key string) (tea.Model, tea.Cmd) {
 	}
 }
 
+func (m *model) refreshLiveWidget(now time.Time) {
+	leftW := m.width / 2
+	if m.zoomMode == 1 {
+		leftW = m.width - 2
+	}
+	m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW), m.lastCPUMetrics, m.netState, now)
+}
+
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		leftW := m.width / 2
-		m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+		m.refreshLiveWidget(time.Now())
 
 	case spinTickMsg:
 		if m.actionRunning {
@@ -1451,14 +2438,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
+		now := time.Time(msg)
 		m.cursorBlink = !m.cursorBlink
-		leftW := m.width / 2
-		m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+		currCPU := readAllCPUSamples()
+		m.lastCPUMetrics = computeCPUMetrics(m.prevCPUSamples, currCPU)
+		m.prevCPUSamples = currCPU
+		m.netState = updateNetTrafficState(m.netState, now, 1.0)
+		m.refreshLiveWidget(now)
 		return m, tickCmd()
 
 	case actionDoneMsg:
 		m.actionRunning = false
-		ts := time.Now().Format("15:04:05")
+		now := time.Now()
+		ts := now.Format("15:04:05")
 		m.lastActionTitle = fmt.Sprintf("[%s] %s", ts, msg.title)
 		m.lastActionOut = msg.output
 		m.rightScroll = 0
@@ -1467,8 +2459,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.promptMsg = "Gotowe: " + msg.title
 		}
-		leftW := m.width / 2
-		m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+		m.refreshLiveWidget(now)
 
 	case tea.KeyMsg:
 		key := msg.String()
@@ -1478,8 +2469,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.promptMsg = "Ukryto do powłoki (Ctrl+O wraca do action-mc)"
 				return m, tea.ExitAltScreen
 			} else {
-				leftW := m.width / 2
-				m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+				m.refreshLiveWidget(time.Now())
 				m.promptMsg = "Przywrócono action-mc (Ctrl+O ukrywa do powłoki)"
 				return m, tea.EnterAltScreen
 			}
@@ -1527,8 +2517,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "esc", "q":
 				m.settingsMode = false
 				saveConfig(m.cfgPath, m.cfg)
-				leftW := m.width / 2
-				m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+				m.refreshLiveWidget(time.Now())
 				m.promptMsg = "Zapisano bloki widżetu"
 			case "up", "k":
 				if m.setIdx > 0 {
@@ -1542,8 +2531,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				b := allBlocksOrder[m.setIdx]
 				m.cfg.EnabledBlocks[b] = !m.cfg.EnabledBlocks[b]
 				saveConfig(m.cfgPath, m.cfg)
-				leftW := m.width / 2
-				m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+				m.refreshLiveWidget(time.Now())
 			}
 			return m, nil
 		}
@@ -1598,6 +2586,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch key {
 		case "ctrl+c", "q", "f10":
 			saveConfig(m.cfgPath, m.cfg)
+			saveNetTrafficState(m.netState)
 			return m, tea.Quit
 		case "z":
 			m.zoomCycleCount++
@@ -1608,11 +2597,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.ExitAltScreen
 			}
 			m.zoomMode = (m.zoomMode + 1) % 3
-			leftW := m.width / 2
-			if m.zoomMode == 1 {
-				leftW = m.width - 2
-			}
-			m.liveWidgetText = buildLiveWidgetText(m.cfg, computeBarWidth(leftW))
+			m.refreshLiveWidget(time.Now())
 			switch m.zoomMode {
 			case 1:
 				m.promptMsg = "Powiększono LEWE okno ([z] = przełącz widok)"
@@ -2196,4 +3181,3 @@ func main() {
 		os.Exit(1)
 	}
 }
-
