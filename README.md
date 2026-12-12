@@ -9,6 +9,7 @@
 ![Linux](https://img.shields.io/badge/OS-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![GTK 3](https://img.shields.io/badge/GUI-GTK%203%20%2F%20PyGObject-4A86CF?style=for-the-badge&logo=gnome&logoColor=white)
+![Go](https://img.shields.io/badge/TUI-Go%20%2F%20Bubble%20Tea-00ADD8?style=for-the-badge&logo=go&logoColor=white)
 ![Security](https://img.shields.io/badge/Security-UFW%20%7C%20Lynis%20%7C%20ClamAV-0F766E?style=for-the-badge)
 ![Network](https://img.shields.io/badge/Network-Traffic%20%26%20VPN-2563EB?style=for-the-badge)
 ![License](https://img.shields.io/badge/License-MIT-16A34A?style=for-the-badge)
@@ -18,6 +19,7 @@
 **System Dashboard** (`dashboard-gtk3-v48.py`) to lekki, zawsze widoczny na wierzchu (*always-on-top*), bezramkowy widget desktopowy stworzony w **Python 3** i **GTK 3** dla systemów Linux. Aplikacja dostarcza w czasie rzeczywistym najważniejszych informacji o sprzęcie, obciążeniu zasobów, ruchu sieciowym (wraz z limitami transferu, szacowaniem kosztów i statusem VPN) oraz stanie bezpieczeństwa systemu — bez obciążania środowiska graficznego.
 
 [Główne funkcje](#główne-funkcje) •
+[Odpowiednik CLI / TUI — `action-mc`](#odpowiednik-cli--tui--action-mc) •
 [Wymagane pakiety i programy](#wymagane-pakiety-i-zewnętrzne-programy) •
 [Interfejs i personalizacja](#interfejs-i-personalizacja) •
 [Uruchamianie](#uruchamianie) •
@@ -59,6 +61,54 @@
 * **Integracja z Lynis:** odczyt najnowszego raportu HTML z audytu bezpieczeństwa (data audytu i *Hardening Index* w skali `/100 pkt`, alert gdy raport jest starszy niż 7 dni) oraz uruchamianie nowego audytu z poziomu menu.
 
 * **Integracja z ClamAV / ClamTk:** sprawdzanie statusu usługi, wersji i daty bazy sygnatur (`sigtool` / `freshclam`), weryfikacja dostępności nowszych definicji oraz podgląd wyników ostatnich skanowań.
+
+## 💻 Odpowiednik CLI / TUI — `action-mc`
+
+`action-mc` to terminalowy (TUI) odpowiednik pulpitu System Dashboard napisany w Go (Bubble Tea + Lipgloss), zaprojektowany w układzie dwuokiennym inspirowanym Midnight Commanderem. Pozwala wygodnie monitorować system i uruchamiać te same akcje administracyjne z poziomu terminala lub połączenia SSH — bez konieczności używania środowiska graficznego.
+
+### ✨ Najważniejsze funkcje action-mc
+
+* **Widok dwuokienny z paskiem menu:**
+  * **Lewe okno:** widżet na żywo (paski postępu CPU, RAM i SWAP, status systemu, dysków, sieci i bezpieczeństwa) lub kontekstowe formularze i okna potwierdzeń.
+  * **Prawe okno:** wyniki wykonanych poleceń, raporty i logi z przewijaniem (`PgUp` / `PgDn`) oraz wskaźnikiem postępu podczas działania akcji.
+  * **Rozwijane menu górne (`F9` / `m`):** kategorie **System**, **Sieć**, **Bezpieczeństwo** oraz **Opcje**.
+
+* **System, procesy i czyszczenie:**
+  * Podgląd informacji o systemie, zalogowanych użytkowników (`who`), szczegółów CPU i RAM/SWAP oraz szybkie zwalnianie pamięci SWAP.
+  * Zestawienia najbardziej obciążających procesów (`Top procesy (CPU)` oraz `Top procesy (RAM)`).
+  * Bezpieczny podgląd miejsc do wyczyszczenia (`Skanuj czyszczenie (podgląd)` — pamięć podręczna APT, raporty awarii, logi, cache przeglądarek, Kosz).
+
+* **Sieć, VPN, DNS i zapora UFW:**
+  * Raport zużycia transferu i kosztów (`Raport zużycia sieci i kosztów`) oparty o dane z `dashboard_net_cache.json` oraz formularz ustawiania kwoty miesięcznej i stawki pakietu.
+  * Oznaczanie aktywnego SSID jako hotspot, ponowne łączenie Wi-Fi, restart usług NetworkManager i systemd-resolved oraz przeładowanie UFW.
+  * **Kreator połączenia VPN (Wizard)** (rozłączenie aktywnego VPN/kill switcha → restart NetworkManager → ponowne połączenie VPN → zapis logu do `~/.config/vpn-country-indicator/vpn_wizard.log`) oraz wbudowany **Kill switch** (włączanie, wyłączanie i test wycieków IPv4/IPv6).
+  * Okna podręczne (*popup*) i formularze do zarządzania profilami DNS (w tym `VPN (auto / revert)`), UFW oraz profilami połączeń NetworkManager (aktywacja/wyłączanie, podgląd szczegółów, przełączanie `autoconnect`, duplikowanie, eksport, import `.conf`/`.ovpn`, dodawanie Ethernet, backup, przywracanie kopii i usuwanie).
+
+* **Bezpieczeństwo i personalizacja:**
+  * Pełny podgląd bezpieczeństwa, sprawdzanie aktualizacji oraz uruchamianie ustawień aktualizacji i menedżera oprogramowania.
+  * Lista otwartych portów (`ss`), formularz dozwolonych portów i zaufanych aplikacji oraz blokowanie nieoczekiwanych portów regułami `UFW deny`.
+  * Aktualizacja baz ClamAV, uruchamianie ClamTk, podgląd raportów skanowania oraz audyt Lynis.
+  * Włączanie/ukrywanie bloków widżetu w lewym oknie, tryb powiększania okien (`z`), ukrywanie do powłoki (`Ctrl+O`) oraz zapis konfiguracji w `~/.config/action-mc/tui.json`.
+
+### 🚀 Kompilacja i skróty klawiszowe action-mc
+
+Wymagany jest kompilator Go (`go`) oraz zależności modułu `bubbletea` i `lipgloss`:
+
+```bash
+go build -o action-mc .
+./action-mc
+```
+
+| Klawisz / Skrót | Działanie |
+| :--- | :--- |
+| `F9` / `m` | Otwiera lub zamyka górne menu rozwijane |
+| `←` / `→` | Zmienia kategorię w menu (`System`, `Sieć`, `Bezpieczeństwo`, `Opcje`) |
+| `↑` / `↓` | Wybiera akcję w menu / pozycję na liście lub przewija lewe okno |
+| `Enter` | Uruchamia wybraną akcję, otwiera opcje profilu lub zatwierdza formularz |
+| `PgUp` / `PgDn` | Przewija wynik akcji w prawym oknie |
+| `z` | Przełącza powiększenie okna (dwuokienny → lewe → prawe → ukrycie do powłoki) |
+| `Ctrl+O` | Ukrywa/przywłaszcza widok TUI do powłoki |
+| `q` / `F10` / `Ctrl+C` | Zapisuje konfigurację i kończy program |
 
 ## 📦 Wymagane pakiety i zewnętrzne programy
 
