@@ -1369,9 +1369,21 @@ func buildMenus(cfg tuiConfig) []menuCategory {
 			},
 		},
 		{
-			id: "hw_sensors", title: "Temperatury i czujniki", description: "Odczyt z sensors lub stref termicznych /sys/class/thermal",
+			id: "cpu_snap", title: "Szczegóły CPU", description: "Model, rdzenie, taktowanie",
 			run: func(_ *model) (string, error) {
-				return inspectSensorsAndThermals()
+				return execShell(`lscpu | grep -E 'Model name|CPU\(s\)|MHz' || head -n 25 /proc/cpuinfo`, 5)
+			},
+		},
+		{
+			id: "mem_snap", title: "Szczegóły RAM / SWAP", description: "free -h oraz aktywne swapy",
+			run: func(_ *model) (string, error) {
+				return execShell("free -h; echo '---'; cat /proc/swaps", 5)
+			},
+		},
+		{
+			id: "hw_storage", title: "Dyski i partycje", description: "Nośniki, rozmiary, systemy plików, montowania i modele (lsblk)",
+			run: func(_ *model) (string, error) {
+				return inspectStorageAndPartitions()
 			},
 		},
 		{
@@ -1387,9 +1399,9 @@ func buildMenus(cfg tuiConfig) []menuCategory {
 			},
 		},
 		{
-			id: "hw_storage", title: "Dyski i partycje", description: "Nośniki, rozmiary, systemy plików, montowania i modele (lsblk)",
+			id: "hw_sensors", title: "Temperatury i czujniki", description: "Odczyt z sensors lub stref termicznych /sys/class/thermal",
 			run: func(_ *model) (string, error) {
-				return inspectStorageAndPartitions()
+				return inspectSensorsAndThermals()
 			},
 		},
 		{
@@ -1416,27 +1428,15 @@ who -a 2>/dev/null || who`
 			},
 		},
 		{
-			id: "cpu_snap", title: "Szczegóły CPU", description: "Model, rdzenie, taktowanie",
+			id: "top_procs", title: "Top procesy (CPU/RAM)", description: "Najbardziej obciążające procesy",
 			run: func(_ *model) (string, error) {
-				return execShell(`lscpu | grep -E 'Model name|CPU\(s\)|MHz' || head -n 25 /proc/cpuinfo`, 5)
-			},
-		},
-		{
-			id: "mem_snap", title: "Szczegóły RAM / SWAP", description: "free -h oraz aktywne swapy",
-			run: func(_ *model) (string, error) {
-				return execShell("free -h; echo '---'; cat /proc/swaps", 5)
+				return execShell("ps -eo pid,ppid,pcpu,pmem,comm --sort=-pcpu | head -n 18", 5)
 			},
 		},
 		{
 			id: "flush_swap", title: "Zwolnij SWAP", description: "pkexec swapoff -a && swapon -a", danger: true,
 			run: func(_ *model) (string, error) {
 				return execShell("pkexec sh -c 'swapoff -a && swapon -a'", 30)
-			},
-		},
-		{
-			id: "top_procs", title: "Top procesy (CPU/RAM)", description: "Najbardziej obciążające procesy",
-			run: func(_ *model) (string, error) {
-				return execShell("ps -eo pid,ppid,pcpu,pmem,comm --sort=-pcpu | head -n 18", 5)
 			},
 		},
 		{
