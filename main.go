@@ -1586,9 +1586,121 @@ sigtool --info /var/lib/clamav/daily.cvd /var/lib/clamav/daily.cld 2>/dev/null |
 			},
 		},
 		{
-			id: "check_updates", title: "Sprawdź dostępne aktualizacje", description: "apt-check / apt list --upgradable",
+			id: "check_updates", title: "Sprawdź dostępne aktualizacje", description: "Podsumowanie + oprogramowanie i biblioteki (APT, Snap, Flatpak)",
 			run: func(_ *model) (string, error) {
-				return execShell("/usr/lib/update-notifier/apt-check 2>&1 || apt list --upgradable 2>/dev/null | head -n 30", 15)
+				script := `import re, subprocess
+
+def sh(cmd, to=20):
+    try:
+        p = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=to)
+        return (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
+    except Exception as e:
+        return "ERR: " + str(e)
+
+def has_bin(name):
+    return subprocess.run(["sh", "-c", "command -v " + name + " >/dev/null 2>&1"], capture_output=True).returncode == 0
+
+apt_up = {}
+if has_bin("apt-get"):
+    sim = sh("LC_ALL=C apt-get -s dist-upgrade 2>/dev/null || LC_ALL=C apt-get -s upgrade 2>/dev/null", 25)
+    for line in sim.splitlines():
+        if line.startswith("Inst "):
+            parts = line.split()
+            if len(parts) >= 3:
+                pkg = parts[1]
+                m = re.search(r"\(([^\s)]+)\s+([^\s)]+)", line)
+                if m:
+                    apt_up[pkg] = m.group(1) + " -> " + m.group(2)
+                else:
+                    vm = re.search(r"\[([^\]]+)\]", line)
+                    apt_up[pkg] = vm.group(1) if vm else "update"
+
+apt_pkgs = []
+if has_bin("dpkg-query"):
+    dq = sh("dpkg-query -W -f=\x27${Package}\t${Version}\t${Section}\n\x27 2>/dev/null", 15)
+    for line in dq.splitlines():
+        cols = line.split("\t")
+        if len(cols) >= 2:
+            name = cols[0].strip()
+            ver = cols[1].strip()
+            sec = cols[2].strip() if len(cols) >= 3 else ""
+            is_lib = name.startswith("lib") or ("libs" in sec) or ("devel" in sec)
+            kind = "LIB" if is_lib else "APP"
+            apt_pkgs.append((kind, name, ver, apt_up.get(name, "")))
+
+snap_up = {}
+snap_pkgs = []
+if has_bin("snap"):
+    s_ref = sh("LC_ALL=C snap refresh --list 2>/dev/null || true", 20)
+    for line in s_ref.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) >= 2:
+            snap_up[cols[0]] = "-> " + cols[1]
+    s_list = sh("LC_ALL=C snap list 2>/dev/null || true", 15)
+    for line in s_list.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) >= 2:
+            name, ver = cols[0], cols[1]
+            low = name.lower()
+            is_lib = any(k in low for k in ("mesa", "ffmpeg", "gtk", "qt", "core", "gnome-", "kde-", "kf5", "kf6"))
+            kind = "LIB" if is_lib else "APP"
+            snap_pkgs.append((kind, name, ver, snap_up.get(name, "")))
+
+fp_up = {}
+fp_pkgs = []
+if has_bin("flatpak"):
+    f_ref = sh("LC_ALL=C flatpak remote-ls --updates --columns=application,version 2>/dev/null || true", 20)
+    for line in f_ref.splitlines():
+        cols = line.split("\t")
+        if cols and cols[0].strip():
+            app_id = cols[0].strip()
+            nver = cols[1].strip() if len(cols) > 1 and cols[1].strip() else "update"
+            fp_up[app_id] = "-> " + nver
+    f_list = sh("LC_ALL=C flatpak list --columns=name,application,version 2>/dev/null || true", 15)
+    for line in f_list.splitlines():
+        cols = line.split("\t")
+        if len(cols) >= 2:
+            name = cols[0].strip()
+            app_id = cols[1].strip()
+            ver = cols[2].strip() if len(cols) >= 3 and cols[2].strip() else "-"
+            low_id = app_id.lower()
+            is_lib = any(k in low_id for k in ("platform", "sdk", "mesa", "ffmpeg", "codec", "gl", "vulkan", "freedesktop", "gnome", "kde"))
+            kind = "LIB" if is_lib else "APP"
+            upd = fp_up.get(app_id, fp_up.get(name, ""))
+            disp = name + " (" + app_id + ")" if app_id and app_id != name else name
+            fp_pkgs.append((kind, disp, ver, upd))
+
+all_items = []
+for k, n, v, u in apt_pkgs:
+    all_items.append(("APT", k, n, v, u))
+for k, n, v, u in snap_pkgs:
+    all_items.append(("SNAP", k, n, v, u))
+for k, n, v, u in fp_pkgs:
+    all_items.append(("FLATPAK", k, n, v, u))
+
+tot_apt_upd = len(apt_up)
+tot_snap_upd = len(snap_up)
+tot_fp_upd = len(fp_up)
+tot_upd = tot_apt_upd + tot_snap_upd + tot_fp_upd
+lib_upd = sum(1 for _, k, _, _, u in all_items if k == "LIB" and u)
+app_upd = sum(1 for _, k, _, _, u in all_items if k == "APP" and u)
+
+print("PODSUMOWANIE: Aktualizacje razem=%d (APT=%d, SNAP=%d, FLATPAK=%d) | Zainstalowane razem=%d (APP/LIB aktualizacje: APP=%d, LIB=%d)" % (tot_upd, tot_apt_upd, tot_snap_upd, tot_fp_upd, len(all_items), app_upd, lib_upd))
+print("%-7s | %-3s | %-36s | %-20s | %s" % ("ZRODLO", "TYP", "PAKIET", "WERSJA", "AKTUALIZACJA"))
+print("-" * 92)
+
+all_items.sort(key=lambda x: (0 if x[4] else 1, x[2].lower(), x[0]))
+
+for src_t, k, n, v, u in all_items:
+    upd_txt = u if u else "-"
+    print("%-7s | %-3s | %-36s | %-20s | %s" % (src_t, k, n, v, upd_txt))
+`
+				tmpFile := "/tmp/action_mc_check_updates.py"
+				if err := os.WriteFile(tmpFile, []byte(script), 0o600); err != nil {
+					return "", err
+				}
+				defer os.Remove(tmpFile)
+				return execShell("python3 "+tmpFile, 35)
 			},
 		},
 		{
