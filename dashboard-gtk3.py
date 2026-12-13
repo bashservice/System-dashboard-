@@ -24,7 +24,7 @@ from gi.repository import Gtk, Gdk, GLib, Pango
 
 
 APP_NAME = "System Dashboard"
-APP_VERSION = "v55"
+APP_VERSION = "v59"
 
 # 0.25 krycia oznacza 75% przezroczystości tła.
 BACKGROUND_ALPHA = 0.25
@@ -55,6 +55,7 @@ LAYOUT_FILE = APP_CONFIG_DIR / "dashboard_layout.json"
 WIDGET_NET_CACHE_FILE = APP_CONFIG_DIR / "dashboard_net_cache.json"
 
 DEFAULT_BLOCK_ORDER = [
+    "banner_block",
     "cpu_block",
     "ram_block",
     "top_cpu_block",
@@ -2547,8 +2548,10 @@ class Dashboard(Gtk.Window):
         return int(base_h + 6)
 
     def compute_bar_width(self, reserved_chars=13):
-        max_chars = 38
-        for lbl in getattr(self, "all_data_labels", []):
+        max_chars = 28
+        for block_id, lbl in getattr(self, "content_labels_map", {}).items():
+            if block_id in self.collapsed_blocks or not lbl.get_visible():
+                continue
             txt = self.get_plain_text(lbl)
             for line in txt.splitlines():
                 if line.startswith(("ALL ", "CPU", "RAM ", "SWAP ")):
@@ -2588,14 +2591,25 @@ class Dashboard(Gtk.Window):
                 max_line_px = w
             total_text_h += self.estimate_label_height_px(block_id, lbl)
 
-        for title_lbl in getattr(self, "all_title_labels", []):
+        arrow_pad = 54 if self.global_resize_active else 8
+        for block_id, title_lbl in getattr(self, "title_labels_map", {}).items():
             txt = self.get_plain_text(title_lbl)
             w, _ = self.measure_text_px(txt)
-            if w + 90 > max_line_px:
-                max_line_px = w + 90
+            extra_btn_w = 88 if (block_id == "security_block" and block_id not in self.collapsed_blocks) else 0
+            title_total_w = w + arrow_pad + extra_btn_w
+            if title_total_w > max_line_px:
+                max_line_px = title_total_w
 
         extra_w = 28 if self.global_resize_active else 14
         target_w = max(220, max_line_px + extra_w)
+
+        if hasattr(self, "top_status_label"):
+            status_txt = self.get_plain_text(self.top_status_label)
+            if status_txt:
+                n_lines = max(1, len(status_txt.splitlines()))
+                if n_lines > 1:
+                    _, one_line_h = self.measure_text_px("Ag")
+                    total_text_h += (n_lines - 1) * (one_line_h + 3)
 
         visible_headers = 1 + sum(1 for bid in self.block_order if bid not in self.collapsed_blocks)
         headers_h = visible_headers * max(20, int(self.font_size * 1.65))
@@ -2675,14 +2689,18 @@ class Dashboard(Gtk.Window):
             content_lbl.set_visible(not is_collapsed)
             if block_id == "cpu_block" and hasattr(self, "cpu_spark_box"):
                 self.cpu_spark_box.set_visible(not is_collapsed and bool(self.cpu_history))
+            if block_id == "security_block" and hasattr(self, "sec_check_btn"):
+                self.sec_check_btn.set_visible(not is_collapsed)
 
             title_lbl = self.title_labels_map.get(block_id)
             if title_lbl:
                 ctx = title_lbl.get_style_context()
-                if is_collapsed and self.global_resize_active:
+                if is_collapsed:
                     ctx.add_class("collapsed-header")
                 else:
                     ctx.remove_class("collapsed-header")
+        if hasattr(self, "update_top_status_strip"):
+            self.update_top_status_strip()
 
     def toggle_block_collapsed(self, block_id):
         if block_id in self.collapsed_blocks:
@@ -2718,7 +2736,10 @@ class Dashboard(Gtk.Window):
 
     def refresh_arrows_visibility(self):
         for btn in self.arrow_buttons:
-            btn.set_visible(self.global_resize_active)
+            if self.global_resize_active:
+                btn.show()
+            else:
+                btn.hide()
 
     def refresh_outer_frame_visibility(self):
         ctx = self.outer_frame_ev.get_style_context()
@@ -2889,7 +2910,7 @@ class Dashboard(Gtk.Window):
         return False
 
     def on_header_title_press(self, widget, event, block_id):
-        if event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS and self.global_resize_active:
+        if event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS:
             self.toggle_block_collapsed(block_id)
             return True
         return False
@@ -2923,7 +2944,7 @@ class Dashboard(Gtk.Window):
         lbl.get_style_context().add_class("title")
         lbl.set_xalign(0)
         title_ev.add(lbl)
-        title_ev.set_tooltip_text("W trybie zmiany rozmiaru kliknij, aby schować/pokazać treść")
+        title_ev.set_tooltip_text("Kliknij, aby schować/pokazać treść")
         title_ev.connect("button-press-event", self.on_header_title_press, block_id)
 
         bar.pack_start(title_ev, True, True, 0)
@@ -2933,21 +2954,24 @@ class Dashboard(Gtk.Window):
         if block_id == "security_block":
             self.sec_check_btn = Gtk.Button(label=self.tr("btn_check_now"))
             self.sec_check_btn.set_relief(Gtk.ReliefStyle.NONE)
+            self.sec_check_btn.set_no_show_all(True)
             self.sec_check_btn.get_style_context().add_class("sec-mini-btn")
             self.sec_check_btn.connect("clicked", lambda *_: self.update_security_block(force=True))
-            bar.pack_start(self.sec_check_btn, False, False, 2)
+            bar.pack_end(self.sec_check_btn, False, False, 2)
 
         up_btn = Gtk.Button(label="↑")
         up_btn.set_relief(Gtk.ReliefStyle.NONE)
+        up_btn.set_no_show_all(True)
         up_btn.set_tooltip_text("Przesuń blok wyżej")
         up_btn.connect("clicked", lambda *_, bid=block_id: self.move_block(bid, -1))
-        bar.pack_start(up_btn, False, False, 0)
+        bar.pack_end(up_btn, False, False, 0)
 
         down_btn = Gtk.Button(label="↓")
         down_btn.set_relief(Gtk.ReliefStyle.NONE)
+        down_btn.set_no_show_all(True)
         down_btn.set_tooltip_text("Przesuń blok niżej")
         down_btn.connect("clicked", lambda *_, bid=block_id: self.move_block(bid, 1))
-        bar.pack_start(down_btn, False, False, 0)
+        bar.pack_end(down_btn, False, False, 0)
 
         self.arrow_buttons.extend([up_btn, down_btn])
         return bar, up_btn, down_btn
@@ -3061,42 +3085,22 @@ class Dashboard(Gtk.Window):
         self.bottom_row.pack_end(br, False, False, 0)
         outer_grid.pack_start(self.bottom_row, False, False, 0)
 
-        banner_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-        banner_box.get_style_context().add_class("header-box")
+        top_status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        top_status_bar.get_style_context().add_class("header-box")
 
-        banner_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        banner_title_ev = Gtk.EventBox()
-        banner_title_ev.set_visible_window(False)
-        banner_title_ev.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
-
-        banner_title = Gtk.Label(label=self.get_block_title("banner_block"))
-        banner_title.get_style_context().add_class("title")
-        banner_title.set_xalign(0)
-        banner_title_ev.add(banner_title)
-        banner_title_ev.set_tooltip_text("W trybie zmiany rozmiaru kliknij, aby schować/pokazać treść")
-        banner_title_ev.connect("button-press-event", self.on_header_title_press, "banner_block")
-
-        banner_top.pack_start(banner_title_ev, True, True, 0)
-        self.all_title_labels.append(banner_title)
-        self.title_labels_map["banner_block"] = banner_title
+        self.top_status_label = Gtk.Label()
+        self.top_status_label.get_style_context().add_class("data")
+        self.top_status_label.set_xalign(0)
+        self.top_status_label.set_line_wrap(False)
+        self.top_status_label.set_selectable(False)
+        top_status_bar.pack_start(self.top_status_label, True, True, 0)
 
         close_button = Gtk.Button(label="×")
         close_button.set_relief(Gtk.ReliefStyle.NONE)
         close_button.set_tooltip_text("Zamknij widżet")
         close_button.connect("clicked", self.on_close)
-        banner_top.pack_end(close_button, False, False, 2)
-        banner_box.pack_start(banner_top, False, False, 0)
-
-        self.hw_user_label = Gtk.Label()
-        self.hw_user_label.get_style_context().add_class("data")
-        self.hw_user_label.set_xalign(0)
-        self.hw_user_label.set_selectable(False)
-        banner_box.pack_start(self.hw_user_label, False, False, 0)
-        self.all_data_labels.append(self.hw_user_label)
-        self.content_labels_map["banner_block"] = self.hw_user_label
-
-        self.root.pack_start(banner_box, False, False, 0)
-        self.register_bar("banner_block", banner_box, banner_box, 240, 110)
+        top_status_bar.pack_end(close_button, False, False, 2)
+        self.root.pack_start(top_status_bar, False, False, 0)
 
         self.blocks_container = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -3104,6 +3108,7 @@ class Dashboard(Gtk.Window):
         )
         self.root.pack_start(self.blocks_container, False, False, 0)
 
+        self.hw_user_label = self.make_single_block("banner_block", 240, 110)
         self.cpu_label = self.make_single_block("cpu_block", 240, 90)
         self.ram_label = self.make_single_block("ram_block", 240, 68)
         self.cpu_process_label = self.make_single_block("top_cpu_block", 240, 96)
@@ -4378,6 +4383,29 @@ class Dashboard(Gtk.Window):
             save_json(CONFIG_FILE, app_cfg)
         dialog.destroy()
 
+    def _set_vpn_inline_status(self, msg, ttl=8.0):
+        self.vpn_status_banner_msg = str(msg or "")
+        self.vpn_status_banner_until = (time.monotonic() + ttl) if msg else 0.0
+
+    def _find_target_vpn_profile_for_reconnect(self):
+        if getattr(self, "last_known_vpn_profile", ""):
+            return self.last_known_vpn_profile
+        nmcli_bin = shutil.which("nmcli") or "/usr/bin/nmcli"
+        all_vpns = self.get_all_vpn_profiles()
+        for prof in all_vpns:
+            try:
+                res = subprocess.run(
+                    [nmcli_bin, "-g", "connection.autoconnect", "connection", "show", "id", prof],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if res.returncode == 0 and res.stdout.strip().lower() in ("yes", "true", "1"):
+                    return prof
+            except (OSError, subprocess.SubprocessError):
+                continue
+        return all_vpns[0] if all_vpns else ""
+
     def _trigger_vpn_tunnel_lost_autorestart(self):
         if self.vpn_autorestart_in_progress:
             return
@@ -4387,58 +4415,121 @@ class Dashboard(Gtk.Window):
 
         self.vpn_autorestart_in_progress = True
         self.last_vpn_autorestart_ts = now_m
-        alert_msg = self._get_vpn_autorestart_msg()
-        self.vpn_status_banner_msg = alert_msg
-        self.vpn_status_banner_until = now_m + 18.0
-        self._log_vpn_wizard_step(f"AUTO-RESTART NM: {alert_msg}")
-
-        # Pokaż powiadomienie systemowe / okno nieblokujące, aby użytkownik widział komunikat
-        if shutil.which("notify-send"):
-            try:
-                subprocess.Popen(
-                    ["notify-send", "-u", "critical", "VPN — NetworkManager", alert_msg],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            except OSError:
-                pass
+        target_vpn = self._find_target_vpn_profile_for_reconnect()
+        self._log_vpn_wizard_step(f"AUTO-RESTART NM: wykryto zamknięcie tunelu (cel VPN: {target_vpn or 'auto'})")
 
         import threading
 
         def worker():
             try:
+                # 1. Odliczanie 5 sekund z informacją w linii VPN:
+                for sec_left in range(5, 0, -1):
+                    # Jeśli w międzyczasie tunel sam wrócił, przerwij restart
+                    if self._is_vpn_tunnel_up():
+                        def cancel_ui():
+                            self.vpn_autorestart_in_progress = False
+                            self._set_vpn_inline_status("", 0.0)
+                            self.update_network_combined(time.monotonic())
+                            return False
+                        GLib.idle_add(cancel_ui)
+                        return
+                    GLib.idle_add(
+                        lambda s=sec_left: (
+                            self._set_vpn_inline_status(f"brak — restart za {s} sek.", 2.5),
+                            self.update_network_combined(time.monotonic()),
+                        ) and False
+                    )
+                    time.sleep(1.0)
+
+                # 2. Restart NetworkManager
+                GLib.idle_add(
+                    lambda: (
+                        self._set_vpn_inline_status("restart NetworkManager...", 20.0),
+                        self.update_network_combined(time.monotonic()),
+                    ) and False
+                )
+
                 systemctl_bin = shutil.which("systemctl") or "/usr/bin/systemctl"
                 pkexec_bin = shutil.which("pkexec")
                 sudo_bin = shutil.which("sudo")
-                # Najpierw spróbuj bez hasła (sudo -n lub bezpośredni polkit), a w razie potrzeby pkexec
-                cmds = [
-                    [systemctl_bin, "restart", "NetworkManager"],
-                ]
+                nmcli_bin = shutil.which("nmcli") or "/usr/bin/nmcli"
+
+                cmds = [[systemctl_bin, "restart", "NetworkManager"]]
                 if sudo_bin:
                     cmds.append([sudo_bin, "-n", systemctl_bin, "restart", "NetworkManager"])
                 if pkexec_bin:
                     cmds.append([pkexec_bin, systemctl_bin, "restart", "NetworkManager"])
 
-                ok = False
+                nm_ok = False
                 for cmd in cmds:
                     try:
                         res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
                         if res.returncode == 0:
-                            ok = True
+                            nm_ok = True
                             break
                     except (OSError, subprocess.SubprocessError):
                         continue
 
+                if not nm_ok:
+                    def fail_nm_ui():
+                        self.vpn_autorestart_in_progress = False
+                        self._set_vpn_inline_status("błąd restartu NetworkManager", 8.0)
+                        self.update_network_combined(time.monotonic())
+                        return False
+                    GLib.idle_add(fail_nm_ui)
+                    return
+
+                # 3. Oczekiwanie na gotowość sieci bazowej po restarcie NM
+                for _ in range(12):
+                    try:
+                        st = subprocess.run(
+                            [nmcli_bin, "-t", "-f", "STATE", "general"],
+                            capture_output=True,
+                            text=True,
+                            timeout=3.0,
+                        )
+                        if st.returncode == 0 and "connected" in (st.stdout or "").lower() and "disconnect" not in (st.stdout or "").lower():
+                            break
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    time.sleep(0.8)
+
+                # 4. Próba połączenia z VPN i weryfikacja tunelu
+                if not self._is_vpn_tunnel_up() and target_vpn:
+                    GLib.idle_add(
+                        lambda p=target_vpn: (
+                            self._set_vpn_inline_status(f"próba łączenia z VPN ({p})...", 20.0),
+                            self.update_network_combined(time.monotonic()),
+                        ) and False
+                    )
+                    up_cmds = [[nmcli_bin, "connection", "up", "id", target_vpn]]
+                    if sudo_bin:
+                        up_cmds.append([sudo_bin, "-n", nmcli_bin, "connection", "up", "id", target_vpn])
+                    if pkexec_bin:
+                        up_cmds.append([pkexec_bin, nmcli_bin, "connection", "up", "id", target_vpn])
+                    for ucmd in up_cmds:
+                        try:
+                            ures = subprocess.run(ucmd, capture_output=True, text=True, timeout=25)
+                            if ures.returncode == 0:
+                                break
+                        except (OSError, subprocess.SubprocessError):
+                            continue
+
+                # Weryfikacja końcowa czy tunel rzeczywiście działa
+                tunnel_verified = False
+                for _ in range(6):
+                    if self._is_vpn_tunnel_up():
+                        tunnel_verified = True
+                        break
+                    time.sleep(0.5)
+
                 def finish_ui():
                     self.vpn_autorestart_in_progress = False
                     self.last_vpn_refresh = 0.0
-                    if ok:
-                        self.vpn_status_banner_msg = "Połączenie sieciowe (NetworkManager) zostało zrestartowane."
-                        self.vpn_status_banner_until = time.monotonic() + 6.0
+                    if tunnel_verified:
+                        self._set_vpn_inline_status("połączono z VPN ✓", 5.0)
                     else:
-                        self.vpn_status_banner_msg = "Błąd autorestartu NetworkManager (sprawdź uprawnienia)."
-                        self.vpn_status_banner_until = time.monotonic() + 8.0
+                        self._set_vpn_inline_status("nie udało się połączyć z VPN", 8.0)
                     self.update_network_combined(time.monotonic())
                     return False
 
@@ -4448,11 +4539,114 @@ class Dashboard(Gtk.Window):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def update_top_status_strip(self):
+        if not hasattr(self, "top_status_label"):
+            return
+
+        # 1. Ikona firewall (🧱) bez napisu UFW: kolorowa gdy ON, szara gdy OFF
+        ufw_on = None
+        if isinstance(self.security_snapshot, dict) and self.security_snapshot.get("ufw_enabled") is not None:
+            ufw_on = bool(self.security_snapshot.get("ufw_enabled"))
+        else:
+            try:
+                with open("/etc/ufw/ufw.conf", encoding="utf-8") as f:
+                    for line in f:
+                        if line.strip().lower().startswith("enabled="):
+                            ufw_on = line.strip().split("=", 1)[1].strip().lower() == "yes"
+                            break
+            except OSError:
+                pass
+        ufw_markup = (
+            '<span foreground="#51e0ad">🧱</span>'
+            if ufw_on
+            else '<span foreground="#7a828e">🧱</span>'
+        )
+
+        # 2. Flaga kraju / tarcza VPN bez napisu VPN: kolorowa gdy aktywna, szara gdy wyłączona
+        vpn_up = self._is_vpn_tunnel_up()
+        if vpn_up:
+            v_icon = self.current_vpn_flag if self.current_vpn_flag else "🛡️"
+            vpn_markup = f'<span foreground="#51e0ad">{html.escape(v_icon)}</span>'
+        else:
+            vpn_markup = '<span foreground="#7a828e">🛡️</span>'
+
+        # 3. CPU % i RAM % bez zbędnych odstępów
+        cpu_pct = self.cpu_history[-1] if self.cpu_history else 0.0
+        ram_used, ram_total, _, _ = read_memory()
+        ram_pct = (100.0 * ram_used / ram_total) if ram_total else 0.0
+        cpu_col = percent_to_tier_color(cpu_pct)
+        ram_col = percent_to_tier_color(ram_pct)
+        cpu_ram_markup = (
+            f'CPU:<span foreground="{cpu_col}">{cpu_pct:.0f}%</span>'
+            f'RAM:<span foreground="{ram_col}">{ram_pct:.0f}%</span>'
+        )
+
+        # 4. Dyskietka 💾 + zajęcie dysku Root w %
+        try:
+            du = shutil.disk_usage("/")
+            disk_pct = (100.0 * du.used / du.total) if du.total else 0.0
+        except OSError:
+            disk_pct = 0.0
+        disk_col = percent_to_tier_color(disk_pct)
+        disk_markup = f'💾<span foreground="{disk_col}">{disk_pct:.0f}%</span>'
+
+        # 5. Dzienne zużycie ze wszystkich sesji (↓ pobrane / ↑ wysłane), odświeżane co >= 10 MiB
+        today_key = self.net_cache.get("day_key") or datetime.date.today().strftime("%Y-%m-%d")
+        day_rx = int(self.net_cache.get("day_rx", 0) or 0)
+        day_tx = int(self.net_cache.get("day_tx", 0) or 0)
+        step_bytes = 10 * 1024 * 1024  # 10 MiB
+        last_disp = getattr(self, "_top_strip_net_disp", None)
+        if (
+            last_disp is None
+            or last_disp[0] != today_key
+            or abs(day_rx - last_disp[1]) >= step_bytes
+            or abs(day_tx - last_disp[2]) >= step_bytes
+        ):
+            self._top_strip_net_disp = (today_key, day_rx, day_tx)
+        disp_rx = self._top_strip_net_disp[1]
+        disp_tx = self._top_strip_net_disp[2]
+        net_day_markup = f'↓{html.escape(format_bytes(disp_rx))}↑{html.escape(format_bytes(disp_tx))}'
+
+        # Atomowe tokeny (nigdy nie dzielone w środku wartości/jednostki przy zawijaniu wierszy)
+        rx_tok_plain = f"↓{format_bytes(disp_rx)}"
+        tx_tok_plain = f"↑{format_bytes(disp_tx)}"
+        rx_tok_markup = html.escape(rx_tok_plain)
+        tx_tok_markup = html.escape(tx_tok_plain)
+
+        tokens = [
+            (f"🧱🛡️CPU:{cpu_pct:.0f}%", f"{ufw_markup}{vpn_markup}CPU:<span foreground=\"{cpu_col}\">{cpu_pct:.0f}%</span>"),
+            (f"RAM:{ram_pct:.0f}%", f"RAM:<span foreground=\"{ram_col}\">{ram_pct:.0f}%</span>"),
+            (f"💾{disk_pct:.0f}%", disk_markup),
+            (rx_tok_plain, rx_tok_markup),
+            (tx_tok_plain, tx_tok_markup),
+        ]
+
+        avail_px = max(140, int(getattr(self, "window_width", 260)) - 34)
+        lines_out = []
+        cur_plain = ""
+        cur_markup = ""
+        for t_plain, t_markup in tokens:
+            sep = " " if cur_plain else ""
+            cand_plain = f"{cur_plain}{sep}{t_plain}"
+            cand_w, _ = self.measure_text_px(cand_plain)
+            if cur_plain and cand_w > avail_px:
+                lines_out.append(cur_markup)
+                cur_plain = t_plain
+                cur_markup = t_markup
+            else:
+                cur_plain = cand_plain
+                cur_markup = f"{cur_markup}{sep}{t_markup}"
+        if cur_markup:
+            lines_out.append(cur_markup)
+
+        self.top_status_label.set_markup("\n".join(lines_out))
+
     def refresh_fast_net(self):
         if self.reads_paused:
             return True
         now = time.monotonic()
         self.update_network_combined(now)
+        self.update_top_status_strip()
         return True
 
     def action_vpn_wizard(self):
@@ -5242,6 +5436,10 @@ class Dashboard(Gtk.Window):
         self.last_vpn_refresh = now
 
         vpn_is_up = self._is_vpn_tunnel_up()
+        if vpn_is_up:
+            act_list = self.get_active_vpn_profiles()
+            if act_list:
+                self.last_known_vpn_profile = act_list[0]
         if self.prev_vpn_connected is True and not vpn_is_up:
             if self._is_vpn_autorestart_enabled():
                 self._trigger_vpn_tunnel_lost_autorestart()
@@ -5254,13 +5452,17 @@ class Dashboard(Gtk.Window):
         if net_title_lbl:
             net_title_lbl.set_text(self.get_block_title("net_block"))
 
-        vpn_part = f"VPN: {vpn_flag} {vpn_txt}" if vpn_flag else f"VPN: {vpn_txt}"
+        inline_vpn_msg = ""
+        if self.vpn_status_banner_msg and now <= self.vpn_status_banner_until:
+            inline_vpn_msg = self.vpn_status_banner_msg
+
+        if inline_vpn_msg:
+            vpn_part = f"VPN: {inline_vpn_msg}"
+        else:
+            vpn_part = f"VPN: {vpn_flag} {vpn_txt}" if vpn_flag else f"VPN: {vpn_txt}"
+
         ks_state = (self.tr("sec_on") if self._is_killswitch_enabled() else self.tr("sec_off"))
         ks_part = f"Kill switch (UFW): {ks_state}"
-
-        banner_line = None
-        if self.vpn_status_banner_msg and now <= self.vpn_status_banner_until:
-            banner_line = f"⚠ {self.vpn_status_banner_msg}"
 
         lines = [
             f"{self.tr('net_traffic')}: ↓ {format_bytes(received_rate)}/s  |  ↑ {format_bytes(sent_rate)}/s",
@@ -5279,13 +5481,14 @@ class Dashboard(Gtk.Window):
             vpn_part,
             ks_part,
         ])
-        if banner_line:
-            lines.append(banner_line)
 
         rendered_net = []
         for line in lines:
-            if (line == quota_part and quota_alert) or (banner_line and line == banner_line):
+            if line == quota_part and quota_alert:
                 rendered_net.append(f'<span foreground="{ALERT_COLOR}">{html.escape(line)}</span>')
+            elif line == vpn_part and inline_vpn_msg:
+                col_vpn = "#51e0ad" if "✓" in inline_vpn_msg else "#ffd166"
+                rendered_net.append(f'<span foreground="{col_vpn}">{html.escape(line)}</span>')
             elif line == vpn_part and not vpn_is_up and self._is_vpn_autorestart_enabled():
                 rendered_net.append(f'<span foreground="#ffd166">{html.escape(line)}</span>')
             else:
@@ -5546,6 +5749,7 @@ class Dashboard(Gtk.Window):
             self.update_hw_user_bar()
             self.last_json_refresh = now
 
+        self.update_top_status_strip()
         self.fit_size_to_content()
         return True
 
