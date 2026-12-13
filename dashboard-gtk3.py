@@ -24,7 +24,7 @@ from gi.repository import Gtk, Gdk, GLib, Pango
 
 
 APP_NAME = "System Dashboard"
-APP_VERSION = "v59"
+APP_VERSION = "v62"
 
 # 0.25 krycia oznacza 75% przezroczystości tła.
 BACKGROUND_ALPHA = 0.25
@@ -2611,9 +2611,13 @@ class Dashboard(Gtk.Window):
                     _, one_line_h = self.measure_text_px("Ag")
                     total_text_h += (n_lines - 1) * (one_line_h + 3)
 
-        visible_headers = 1 + sum(1 for bid in self.block_order if bid not in self.collapsed_blocks)
-        headers_h = visible_headers * max(20, int(self.font_size * 1.65))
-        spacing_h = (visible_headers + 3) * 5 + (24 if self.global_resize_active else 14)
+        all_collapsed = all(bid in self.collapsed_blocks for bid in self.block_order)
+        expanded_count = sum(1 for bid in self.block_order if bid not in self.collapsed_blocks)
+        visible_headers = 1 + expanded_count
+        _, one_line_h = self.measure_text_px("Ag")
+        header_row_h = max(20, int(one_line_h + 6))
+        headers_h = visible_headers * header_row_h
+        spacing_h = (visible_headers + 2) * 5 + (24 if self.global_resize_active else 14)
         ideal_h = total_text_h + headers_h + spacing_h
 
         screen = self.get_screen()
@@ -2622,16 +2626,28 @@ class Dashboard(Gtk.Window):
             monitor = 0
         geom = screen.get_monitor_geometry(monitor)
 
+        min_h = max(28, header_row_h + 10) if all_collapsed else 120
         target_w = min(geom.width - 8, target_w)
-        target_h = min(geom.height - 16, max(120, ideal_h))
+        target_h = min(geom.height - 16, max(min_h, ideal_h))
 
-        if abs(target_w - self.window_width) > 2 or abs(target_h - self.window_height) > 3 or force:
+        max_avail_h = geom.height - 16
+        needs_vscroll = ideal_h > max_avail_h
+        if hasattr(self, "scroll_win"):
+            self.scroll_win.set_policy(
+                Gtk.PolicyType.NEVER,
+                Gtk.PolicyType.AUTOMATIC if needs_vscroll else Gtk.PolicyType.NEVER,
+            )
+
+        if abs(target_w - self.window_width) > 1 or abs(target_h - self.window_height) > 1 or force:
             self.window_width = target_w
             self.window_height = target_h
+            self.set_size_request(self.window_width, self.window_height)
             self.resize(self.window_width, self.window_height)
             new_x = max(geom.x, min(geom.x + geom.width - self.window_width, self.anchor_right_x - self.window_width))
             new_y = max(geom.y, min(geom.y + geom.height - self.window_height, self.anchor_top_y))
             self.move(new_x, new_y)
+        elif hasattr(self, "set_size_request"):
+            self.set_size_request(self.window_width, self.window_height)
 
     def update_pause_state(self):
         should_pause = bool(
@@ -2684,6 +2700,7 @@ class Dashboard(Gtk.Window):
         self.save_layout()
 
     def apply_collapsed_states(self):
+        all_collapsed = all(bid in self.collapsed_blocks for bid in self.block_order)
         for block_id, content_lbl in self.content_labels_map.items():
             is_collapsed = block_id in self.collapsed_blocks
             content_lbl.set_visible(not is_collapsed)
@@ -2691,6 +2708,10 @@ class Dashboard(Gtk.Window):
                 self.cpu_spark_box.set_visible(not is_collapsed and bool(self.cpu_history))
             if block_id == "security_block" and hasattr(self, "sec_check_btn"):
                 self.sec_check_btn.set_visible(not is_collapsed)
+
+            container_tuple = self.blocks.get(block_id)
+            if container_tuple:
+                container_tuple[0].set_visible(not all_collapsed)
 
             title_lbl = self.title_labels_map.get(block_id)
             if title_lbl:
@@ -2909,6 +2930,29 @@ class Dashboard(Gtk.Window):
             self.update_pause_state()
         return False
 
+    def on_top_header_press(self, widget, event):
+        if event.button == 1 and event.type == getattr(Gdk.EventType, "2BUTTON_PRESS"):
+            self.collapsed_blocks.clear()
+            self.apply_collapsed_states()
+            self.fit_size_to_content(force=True)
+            self.save_layout()
+            return True
+        if event.button == 3:
+            self.install_css()
+            menu = self.build_context_menu("banner_block")
+            menu.popup_at_pointer(event)
+            return True
+        if event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS and not self.global_resize_active:
+            toplevel = self.get_toplevel()
+            if isinstance(toplevel, Gtk.Window):
+                toplevel.begin_move_drag(
+                    event.button,
+                    int(event.x_root),
+                    int(event.y_root),
+                    event.time,
+                )
+        return False
+
     def on_header_title_press(self, widget, event, block_id):
         if event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS:
             self.toggle_block_collapsed(block_id)
@@ -3025,9 +3069,10 @@ class Dashboard(Gtk.Window):
         self.all_title_labels = []
 
         scroll = Gtk.ScrolledWindow()
+        self.scroll_win = scroll
         scroll.set_policy(
             Gtk.PolicyType.NEVER,
-            Gtk.PolicyType.AUTOMATIC,
+            Gtk.PolicyType.NEVER,
         )
         scroll.set_shadow_type(Gtk.ShadowType.NONE)
         self.add(scroll)
@@ -3088,12 +3133,18 @@ class Dashboard(Gtk.Window):
         top_status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         top_status_bar.get_style_context().add_class("header-box")
 
+        top_status_ev = Gtk.EventBox()
+        top_status_ev.set_visible_window(False)
+        top_status_ev.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        top_status_ev.connect("button-press-event", self.on_top_header_press)
+
         self.top_status_label = Gtk.Label()
         self.top_status_label.get_style_context().add_class("data")
         self.top_status_label.set_xalign(0)
         self.top_status_label.set_line_wrap(False)
         self.top_status_label.set_selectable(False)
-        top_status_bar.pack_start(self.top_status_label, True, True, 0)
+        top_status_ev.add(self.top_status_label)
+        top_status_bar.pack_start(top_status_ev, True, True, 0)
 
         close_button = Gtk.Button(label="×")
         close_button.set_relief(Gtk.ReliefStyle.NONE)
@@ -4620,6 +4671,12 @@ class Dashboard(Gtk.Window):
             (rx_tok_plain, rx_tok_markup),
             (tx_tok_plain, tx_tok_markup),
         ]
+
+        all_collapsed = all(bid in self.collapsed_blocks for bid in getattr(self, "block_order", DEFAULT_BLOCK_ORDER))
+        if all_collapsed:
+            single_line_markup = " ".join(t_markup for _, t_markup in tokens)
+            self.top_status_label.set_markup(single_line_markup)
+            return
 
         avail_px = max(140, int(getattr(self, "window_width", 260)) - 34)
         lines_out = []
