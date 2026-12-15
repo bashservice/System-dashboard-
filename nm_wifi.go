@@ -181,15 +181,20 @@ func nmBackupDefault() (string, error) {
 	ts := time.Now().Format("20060102-150405")
 	dest := filepath.Join(home, fmt.Sprintf("nm-profiles-%s.tar.gz", ts))
 
-	cmd := exec.Command("pkexec", "tar", "-czf", "-", "-C", nmSystemConnectionsDir, ".")
-	data, err := cmd.Output()
+	script := fmt.Sprintf("tar -czf %s -C %s .", shellQuote(dest), shellQuote(nmSystemConnectionsDir))
+	cmd := exec.Command("pkexec", "sh", "-c", script)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("tworzenie kopii nie powiodło się: %w", err)
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", fmt.Errorf("tworzenie kopii nie powiodło się: %s", msg)
 	}
-	if err := os.WriteFile(dest, data, 0o600); err != nil {
-		return "", err
+	if info, statErr := os.Stat(dest); statErr == nil {
+		return fmt.Sprintf("Zapisano kopię profili NetworkManager:\n%s\nRozmiar: %d bajtów", dest, info.Size()), nil
 	}
-	return fmt.Sprintf("Zapisano kopię profili NetworkManager:\n%s\nRozmiar: %d bajtów", dest, len(data)), nil
+	return fmt.Sprintf("Zapisano kopię profili NetworkManager:\n%s", dest), nil
 }
 
 // nmRestoreLatest przywraca najnowsze archiwum nm-profiles-*.tar.gz z katalogu domowego.
@@ -680,4 +685,326 @@ func nmSelectProfileCLI() (nmProfile, error) {
 		return nmProfile{}, fmt.Errorf("nieprawidłowy numer profilu")
 	}
 	return profiles[idx-1], nil
+}
+func nmWiFiPowerSaveValueText(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "0", "default":
+		return "domyślne (dziedziczy z globalnego)"
+	case "1":
+		return "ignorowane"
+	case "2":
+		return "wyłączone"
+	case "3":
+		return "włączone"
+	case "":
+		return "brak danych"
+	default:
+		return "nieznane"
+	}
+}
+
+func nmWiFiDevices() ([]string, error) {
+	out, err := nmRun("-t", "-f", "DEVICE,TYPE", "device")
+	if err != nil {
+		return nil, err
+	}
+	var devs []string
+	for _, line := range strings.Split(out, "\n") {
+		fields := nmSplitTerse(line)
+		if len(fields) >= 2 && strings.TrimSpace(fields[1]) == "wifi" && strings.TrimSpace(fields[0]) != "" {
+			devs = append(devs, strings.TrimSpace(fields[0]))
+		}
+	}
+	return devs, nil
+}
+
+func nmInspectWiFiPowerSave() (string, error) {
+	var sb strings.Builder
+	sb.WriteString("=== 1. Ustawienia globalne (NetworkManager) ===\n")
+
+	confFiles := []string{"/etc/NetworkManager/NetworkManager.conf"}
+	if extra, err := filepath.Glob("/etc/NetworkManager/conf.d/*.conf"); err == nil {
+		sort.Strings(extra)
+		confFiles = append(confFiles, extra...)
+	}
+
+	foundGlobal := false
+	for _, filePath := range confFiles {
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			continue
+		}
+		section := ""
+		for idx, rawLine := range strings.Split(string(data), "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+				continue
+			}
+			if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+				section = strings.TrimSpace(line[1 : len(line)-1])
+				continue
+			}
+			if section == "connection" && strings.HasPrefix(line, "wifi.powersave") {
+				eqParts := strings.SplitN(line, "=", 2)
+				if len(eqParts) == 2 && strings.TrimSpace(eqParts[0]) == "wifi.powersave" {
+					val := strings.Fields(strings.TrimSpace(eqParts[1]))
+					vStr := ""
+					if len(val) > 0 {
+						vStr = val[0]
+					}
+					fmt.Fprintf(&sb, "  %s:%d -> wifi.powersave = %s (%s)\n",
+						filePath, idx+1, vStr, nmWiFiPowerSaveValueText(vStr))
+					foundGlobal = true
+				}
+			}
+		}
+	}
+	if !foundGlobal {
+		sb.WriteString("  Brak wpisu wifi.powersave (używana wartość domyślna).\n")
+	}
+
+	sb.WriteString("\n=== 2. Profile połączeń Wi-Fi ===\n")
+	out, err := nmRun("-t", "-f", "NAME,TYPE", "connection", "show")
+	foundProfiles := false
+	if err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			fields := nmSplitTerse(line)
+			if len(fields) >= 2 && fields[1] == "802-11-wireless" {
+				pName := fields[0]
+				pVal, _ := nmRun("-g", "802-11-wireless.powersave", "connection", "show", pName)
+				pVal = strings.TrimSpace(pVal)
+				fmt.Fprintf(&sb, "  %s: 802-11-wireless.powersave = %s (%s)\n",
+					pName, pVal, nmWiFiPowerSaveValueText(pVal))
+				foundProfiles = true
+			}
+		}
+	}
+	if !foundProfiles {
+		sb.WriteString("  Brak zapisanych profili Wi-Fi.\n")
+	}
+
+	sb.WriteString("\n=== 3. Stan karty w tej chwili (iw) ===\n")
+	devs, devErr := nmWiFiDevices()
+	if devErr != nil || len(devs) == 0 {
+		sb.WriteString("  Nie znaleziono interfejsów Wi-Fi.\n")
+	} else {
+		for _, d := range devs {
+			iwOut, iwErr := execShell(fmt.Sprintf("iw dev %s get power_save 2>/dev/null", shellQuote(d)), 5)
+			state := strings.TrimSpace(strings.TrimPrefix(iwOut, "Power save:"))
+			if iwErr != nil || state == "" {
+				state = "brak danych (sprawdź pakiet iw)"
+			}
+			fmt.Fprintf(&sb, "  %s: %s\n", d, state)
+		}
+	}
+
+	sb.WriteString("\nUwaga: interfejsy przewodowe (Ethernet) nie obsługują oszczędzania energii Wi-Fi.\n")
+	return strings.TrimSpace(sb.String()), nil
+}
+
+func nmSetWiFiPowerSave(enable bool) (string, error) {
+	val := "2"
+	iwState := "off"
+	modeLabel := "wyłączone"
+	if enable {
+		val = "3"
+		iwState = "on"
+		modeLabel = "włączone"
+	}
+
+	confPath := "/etc/NetworkManager/conf.d/wifi-powersave.conf"
+	content := fmt.Sprintf("[connection]\nwifi.powersave = %s\n", val)
+
+	innerScript := fmt.Sprintf(
+		"mkdir -p /etc/NetworkManager/conf.d && printf %s > %s && systemctl restart NetworkManager && for d in $(nmcli -t -f DEVICE,TYPE device | awk -F: '$2==\"wifi\" {print $1}'); do iw dev \"$d\" set power_save %s 2>/dev/null || true; done",
+		shellQuote(content), shellQuote(confPath), shellQuote(iwState),
+	)
+	out, err := execShell("pkexec sh -c "+shellQuote(innerScript), 25)
+
+	afterReport, _ := nmInspectWiFiPowerSave()
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Ustawiono oszczędzanie energii Wi-Fi: %s (wifi.powersave = %s)\n", modeLabel, val)
+	if strings.TrimSpace(out) != "" {
+		sb.WriteString(out + "\n")
+	}
+	if afterReport != "" {
+		sb.WriteString("\n" + afterReport)
+	}
+	return strings.TrimSpace(sb.String()), err
+}
+
+// nmListWiFiProfileNames zwraca nazwy zapisanych profili Wi-Fi (802-11-wireless).
+func nmListWiFiProfileNames() ([]string, error) {
+	out, err := nmRun("-t", "-f", "NAME,TYPE", "connection", "show")
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, line := range strings.Split(out, "\n") {
+		fields := nmSplitTerse(line)
+		if len(fields) >= 2 && strings.TrimSpace(fields[1]) == "802-11-wireless" && strings.TrimSpace(fields[0]) != "" {
+			names = append(names, strings.TrimSpace(fields[0]))
+		}
+	}
+	return names, nil
+}
+
+// nmActiveWiFiProfileName zwraca nazwę aktualnie aktywnego profilu Wi-Fi.
+func nmActiveWiFiProfileName() (string, error) {
+	out, err := nmRun("-t", "-f", "NAME,TYPE", "connection", "show", "--active")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := nmSplitTerse(line)
+		if len(fields) >= 2 && strings.TrimSpace(fields[1]) == "802-11-wireless" && strings.TrimSpace(fields[0]) != "" {
+			return strings.TrimSpace(fields[0]), nil
+		}
+	}
+	return "", fmt.Errorf("brak aktywnego połączenia Wi-Fi")
+}
+
+// nmReapplyWiFiProfile przeładowuje profil Wi-Fi, aby zmiany weszły w życie.
+func nmReapplyWiFiProfile(profile string) (string, error) {
+	return nmRunPrivileged("connection", "up", profile)
+}
+
+// nmSetWiFiRadio włącza lub wyłącza radio Wi-Fi.
+func nmSetWiFiRadio(on bool) (string, error) {
+	state := "off"
+	if on {
+		state = "on"
+	}
+	out, err := nmRun("radio", "wifi", state)
+	if err != nil {
+		return nmRunPrivileged("radio", "wifi", state)
+	}
+	return out, nil
+}
+
+// nmRestartWiFi wyłącza i ponownie włącza radio Wi-Fi.
+func nmRestartWiFi() (string, error) {
+	if _, err := nmSetWiFiRadio(false); err != nil {
+		return "", err
+	}
+	time.Sleep(500 * time.Millisecond)
+	if _, err := nmSetWiFiRadio(true); err != nil {
+		return "", err
+	}
+	return "Zrestartowano radio Wi-Fi (off -> on).", nil
+}
+
+// nmSetWiFiSecurityMode przełącza profil między WPA2 (wpa-psk) a WPA3 (sae).
+func nmSetWiFiSecurityMode(profile string, wpa3 bool) (string, error) {
+	keyMgmt := "wpa-psk"
+	label := "WPA2 (wpa-psk)"
+	if wpa3 {
+		keyMgmt = "sae"
+		label = "WPA3 (sae)"
+	}
+	if _, err := nmRunPrivileged("connection", "modify", profile, "802-11-wireless-security.key-mgmt", keyMgmt); err != nil {
+		return "", err
+	}
+	_, upErr := nmReapplyWiFiProfile(profile)
+	if upErr != nil {
+		return fmt.Sprintf("Ustawiono zabezpieczenia %s dla %q, ale reaktywacja nie powiodła się: %v", label, profile, upErr), upErr
+	}
+	return fmt.Sprintf("Ustawiono zabezpieczenia %s dla profilu %q i przeładowano połączenie.", label, profile), nil
+}
+
+// nmSetWiFiBand ustawia pasmo: "a" (5 GHz), "bg" (2.4 GHz) lub "" (auto).
+func nmSetWiFiBand(profile, band string) (string, error) {
+	band = strings.TrimSpace(strings.ToLower(band))
+	if band != "a" && band != "bg" && band != "" {
+		return "", fmt.Errorf("nieprawidłowe pasmo: %q (użyj 'a' dla 5 GHz, 'bg' dla 2,4 GHz lub puste dla Auto)", band)
+	}
+	if _, err := nmRunPrivileged("connection", "modify", profile, "802-11-wireless.band", band); err != nil {
+		return "", err
+	}
+	label := "Auto"
+	if band == "a" {
+		label = "5 GHz (a)"
+	} else if band == "bg" {
+		label = "2,4 GHz (bg)"
+	}
+	_, upErr := nmReapplyWiFiProfile(profile)
+	if upErr != nil {
+		return fmt.Sprintf("Ustawiono pasmo %s dla %q, ale reaktywacja nie powiodła się: %v", label, profile, upErr), upErr
+	}
+	return fmt.Sprintf("Ustawiono pasmo %s dla profilu %q i przeładowano połączenie.", label, profile), nil
+}
+
+// nmSetWiFiAutoconnectPriority ustawia priorytet automatycznego łączenia.
+func nmSetWiFiAutoconnectPriority(profile string, priority int) (string, error) {
+	if _, err := nmRunPrivileged("connection", "modify", profile, "connection.autoconnect-priority", strconv.Itoa(priority)); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Ustawiono autoconnect-priority = %d dla profilu %q.", priority, profile), nil
+}
+
+// nmSetWiFiClonedMAC ustawia randomizację MAC: "permanent", "random" lub "stable".
+func nmSetWiFiClonedMAC(profile, mode string) (string, error) {
+	mode = strings.TrimSpace(strings.ToLower(mode))
+	if mode != "permanent" && mode != "random" && mode != "stable" {
+		return "", fmt.Errorf("nieprawidłowy tryb MAC: %q (użyj permanent, random lub stable)", mode)
+	}
+	if _, err := nmRunPrivileged("connection", "modify", profile, "802-11-wireless.cloned-mac-address", mode); err != nil {
+		return "", err
+	}
+	_, upErr := nmReapplyWiFiProfile(profile)
+	if upErr != nil {
+		return fmt.Sprintf("Ustawiono cloned-mac-address=%s dla %q, ale reaktywacja nie powiodła się: %v", mode, profile, upErr), upErr
+	}
+	return fmt.Sprintf("Ustawiono cloned-mac-address=%s dla profilu %q i przeładowano połączenie.", mode, profile), nil
+}
+
+// nmSetWiFiMetered oznacza połączenie jako limitowane: "yes", "no" lub "unknown".
+func nmSetWiFiMetered(profile, mode string) (string, error) {
+	mode = strings.TrimSpace(strings.ToLower(mode))
+	if mode != "yes" && mode != "no" && mode != "unknown" {
+		return "", fmt.Errorf("nieprawidłowy tryb metered: %q (użyj yes, no lub unknown)", mode)
+	}
+	if _, err := nmRunPrivileged("connection", "modify", profile, "connection.metered", mode); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Ustawiono connection.metered=%s dla profilu %q.", mode, profile), nil
+}
+
+// nmSetWiFiBSSID przypina profil do konkretnego punktu dostępowego (pusty string = usuwa przypięcie).
+func nmSetWiFiBSSID(profile, bssid string) (string, error) {
+	bssid = strings.ToUpper(strings.TrimSpace(bssid))
+	if _, err := nmRunPrivileged("connection", "modify", profile, "802-11-wireless.bssid", bssid); err != nil {
+		return "", err
+	}
+	label := bssid
+	if label == "" {
+		label = "brak (usunięto przypięcie)"
+	}
+	_, upErr := nmReapplyWiFiProfile(profile)
+	if upErr != nil {
+		return fmt.Sprintf("Ustawiono BSSID=%s dla %q, ale reaktywacja nie powiodła się: %v", label, profile, upErr), upErr
+	}
+	return fmt.Sprintf("Ustawiono BSSID=%s dla profilu %q i przeładowano połączenie.", label, profile), nil
+}
+
+// nmSetWiFiDNS ustawia ręczny DNS (np. "1.1.1.1 1.0.0.1") lub przywraca automatyczny (pusty string).
+func nmSetWiFiDNS(profile, dns string) (string, error) {
+	dns = strings.TrimSpace(dns)
+	var err error
+	var label string
+	if dns == "" {
+		_, err = nmRunPrivileged("connection", "modify", profile, "ipv4.dns", "", "ipv4.ignore-auto-dns", "no")
+		label = "automatyczny (DHCP)"
+	} else {
+		_, err = nmRunPrivileged("connection", "modify", profile, "ipv4.dns", dns, "ipv4.ignore-auto-dns", "yes")
+		label = dns + " (ignore-auto-dns=yes)"
+	}
+	if err != nil {
+		return "", err
+	}
+	_, upErr := nmReapplyWiFiProfile(profile)
+	if upErr != nil {
+		return fmt.Sprintf("Ustawiono DNS (%s) dla %q, ale reaktywacja nie powiodła się: %v", label, profile, upErr), upErr
+	}
+	return fmt.Sprintf("Ustawiono DNS (%s) dla profilu %q i przeładowano połączenie.", label, profile), nil
 }

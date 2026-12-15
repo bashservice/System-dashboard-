@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -113,12 +115,15 @@ const (
 type nmPopupInputKind string
 
 const (
-	nmInputNone       nmPopupInputKind = ""
-	nmInputCloneName  nmPopupInputKind = "clone"
-	nmInputExportPath nmPopupInputKind = "export"
-	nmInputWGPath     nmPopupInputKind = "wg_path"
-	nmInputOVPNPath   nmPopupInputKind = "ovpn_path"
-	nmInputEthSpec    nmPopupInputKind = "eth_spec"
+	nmInputNone         nmPopupInputKind = ""
+	nmInputCloneName    nmPopupInputKind = "clone"
+	nmInputExportPath   nmPopupInputKind = "export"
+	nmInputWGPath       nmPopupInputKind = "wg_path"
+	nmInputOVPNPath     nmPopupInputKind = "ovpn_path"
+	nmInputEthSpec      nmPopupInputKind = "eth_spec"
+	nmInputWiFiPriority nmPopupInputKind = "wifi_priority"
+	nmInputWiFiBSSID    nmPopupInputKind = "wifi_bssid"
+	nmInputWiFiDNS      nmPopupInputKind = "wifi_dns"
 )
 
 type tickMsg time.Time
@@ -155,7 +160,7 @@ type netByteSample struct {
 }
 
 type netTrafficState struct {
-	prev        map[string]netByteSample
+	prev         map[string]netByteSample
 	sessionStart time.Time
 	sessionBytes uint64
 	dayKey       string
@@ -188,6 +193,8 @@ type model struct {
 	profListIdx     int
 	profMenuOpen    bool
 	profMenuIdx     int
+	clamMenuOpen    bool
+	clamMenuIdx     int
 	nmProfilesCache []nmProfile
 	editProfKind    profileActionKind
 	editProfIdx     int
@@ -1449,12 +1456,6 @@ who -a 2>/dev/null || who`
 
 	var netActions = []actionDef{
 		{
-			id: "wifi_params", title: "Parametry połączenia Wi-Fi", description: "Interfejs, profil NM, zabezpieczenia, pasmo (2,4/5 GHz) i link iw",
-			run: func(_ *model) (string, error) {
-				return inspectActiveWiFiParams()
-			},
-		},
-		{
 			id: "net_status", title: "Status sieci i interfejsów", description: "Adresy IP, trasy, połączenia NM",
 			run: func(_ *model) (string, error) {
 				return execShell("ip -br addr; echo '---'; nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null || true", 5)
@@ -1551,7 +1552,13 @@ who -a 2>/dev/null || who`
 			},
 		},
 		{
-			id: "open_nm_profiles", title: "Profile połączeń ▸", description: "Lista profili NM w popup: aktywuj/wyłącz, backup, przywróć, skasuj",
+			id: "wifi_params", title: "Parametry połączenia Wi-Fi", description: "Interfejs, profil NM, zabezpieczenia, pasmo (2,4/5 GHz) i link iw",
+			run: func(_ *model) (string, error) {
+				return inspectActiveWiFiParams()
+			},
+		},
+		{
+			id: "open_nm_profiles", title: "Profile połączeń ▸", description: "Lista profili NM w popup: aktywuj/wyłącz, autoconnect, backup, przywróć, skasuj",
 			run: func(m *model) (string, error) {
 				profs, err := nmGetProfiles()
 				if err != nil {
@@ -1588,119 +1595,214 @@ sigtool --info /var/lib/clamav/daily.cvd /var/lib/clamav/daily.cld 2>/dev/null |
 		{
 			id: "check_updates", title: "Sprawdź dostępne aktualizacje", description: "Podsumowanie + oprogramowanie i biblioteki (APT, Snap, Flatpak)",
 			run: func(_ *model) (string, error) {
-				script := `import re, subprocess
-
-def sh(cmd, to=20):
-    try:
-        p = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=to)
-        return (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
-    except Exception as e:
-        return "ERR: " + str(e)
-
-def has_bin(name):
-    return subprocess.run(["sh", "-c", "command -v " + name + " >/dev/null 2>&1"], capture_output=True).returncode == 0
-
-apt_up = {}
-if has_bin("apt-get"):
-    sim = sh("LC_ALL=C apt-get -s dist-upgrade 2>/dev/null || LC_ALL=C apt-get -s upgrade 2>/dev/null", 25)
-    for line in sim.splitlines():
-        if line.startswith("Inst "):
-            parts = line.split()
-            if len(parts) >= 3:
-                pkg = parts[1]
-                m = re.search(r"\(([^\s)]+)\s+([^\s)]+)", line)
-                if m:
-                    apt_up[pkg] = m.group(1) + " -> " + m.group(2)
-                else:
-                    vm = re.search(r"\[([^\]]+)\]", line)
-                    apt_up[pkg] = vm.group(1) if vm else "update"
-
-apt_pkgs = []
-if has_bin("dpkg-query"):
-    dq = sh("dpkg-query -W -f=\x27${Package}\t${Version}\t${Section}\n\x27 2>/dev/null", 15)
-    for line in dq.splitlines():
-        cols = line.split("\t")
-        if len(cols) >= 2:
-            name = cols[0].strip()
-            ver = cols[1].strip()
-            sec = cols[2].strip() if len(cols) >= 3 else ""
-            is_lib = name.startswith("lib") or ("libs" in sec) or ("devel" in sec)
-            kind = "LIB" if is_lib else "APP"
-            apt_pkgs.append((kind, name, ver, apt_up.get(name, "")))
-
-snap_up = {}
-snap_pkgs = []
-if has_bin("snap"):
-    s_ref = sh("LC_ALL=C snap refresh --list 2>/dev/null || true", 20)
-    for line in s_ref.splitlines()[1:]:
-        cols = line.split()
-        if len(cols) >= 2:
-            snap_up[cols[0]] = "-> " + cols[1]
-    s_list = sh("LC_ALL=C snap list 2>/dev/null || true", 15)
-    for line in s_list.splitlines()[1:]:
-        cols = line.split()
-        if len(cols) >= 2:
-            name, ver = cols[0], cols[1]
-            low = name.lower()
-            is_lib = any(k in low for k in ("mesa", "ffmpeg", "gtk", "qt", "core", "gnome-", "kde-", "kf5", "kf6"))
-            kind = "LIB" if is_lib else "APP"
-            snap_pkgs.append((kind, name, ver, snap_up.get(name, "")))
-
-fp_up = {}
-fp_pkgs = []
-if has_bin("flatpak"):
-    f_ref = sh("LC_ALL=C flatpak remote-ls --updates --columns=application,version 2>/dev/null || true", 20)
-    for line in f_ref.splitlines():
-        cols = line.split("\t")
-        if cols and cols[0].strip():
-            app_id = cols[0].strip()
-            nver = cols[1].strip() if len(cols) > 1 and cols[1].strip() else "update"
-            fp_up[app_id] = "-> " + nver
-    f_list = sh("LC_ALL=C flatpak list --columns=name,application,version 2>/dev/null || true", 15)
-    for line in f_list.splitlines():
-        cols = line.split("\t")
-        if len(cols) >= 2:
-            name = cols[0].strip()
-            app_id = cols[1].strip()
-            ver = cols[2].strip() if len(cols) >= 3 and cols[2].strip() else "-"
-            low_id = app_id.lower()
-            is_lib = any(k in low_id for k in ("platform", "sdk", "mesa", "ffmpeg", "codec", "gl", "vulkan", "freedesktop", "gnome", "kde"))
-            kind = "LIB" if is_lib else "APP"
-            upd = fp_up.get(app_id, fp_up.get(name, ""))
-            disp = name + " (" + app_id + ")" if app_id and app_id != name else name
-            fp_pkgs.append((kind, disp, ver, upd))
-
-all_items = []
-for k, n, v, u in apt_pkgs:
-    all_items.append(("APT", k, n, v, u))
-for k, n, v, u in snap_pkgs:
-    all_items.append(("SNAP", k, n, v, u))
-for k, n, v, u in fp_pkgs:
-    all_items.append(("FLATPAK", k, n, v, u))
-
-tot_apt_upd = len(apt_up)
-tot_snap_upd = len(snap_up)
-tot_fp_upd = len(fp_up)
-tot_upd = tot_apt_upd + tot_snap_upd + tot_fp_upd
-lib_upd = sum(1 for _, k, _, _, u in all_items if k == "LIB" and u)
-app_upd = sum(1 for _, k, _, _, u in all_items if k == "APP" and u)
-
-print("PODSUMOWANIE: Aktualizacje razem=%d (APT=%d, SNAP=%d, FLATPAK=%d) | Zainstalowane razem=%d (APP/LIB aktualizacje: APP=%d, LIB=%d)" % (tot_upd, tot_apt_upd, tot_snap_upd, tot_fp_upd, len(all_items), app_upd, lib_upd))
-print("%-7s | %-3s | %-36s | %-20s | %s" % ("ZRODLO", "TYP", "PAKIET", "WERSJA", "AKTUALIZACJA"))
-print("-" * 92)
-
-all_items.sort(key=lambda x: (0 if x[4] else 1, x[2].lower(), x[0]))
-
-for src_t, k, n, v, u in all_items:
-    upd_txt = u if u else "-"
-    print("%-7s | %-3s | %-36s | %-20s | %s" % (src_t, k, n, v, upd_txt))
-`
-				tmpFile := "/tmp/action_mc_check_updates.py"
-				if err := os.WriteFile(tmpFile, []byte(script), 0o600); err != nil {
-					return "", err
+				type pkgItem struct {
+					src  string
+					kind string
+					name string
+					ver  string
+					upd  string
 				}
-				defer os.Remove(tmpFile)
-				return execShell("python3 "+tmpFile, 35)
+
+				aptUp := map[string]string{}
+				if hasBin("apt-get") {
+					sim, _ := execShell("LC_ALL=C apt-get -s dist-upgrade 2>/dev/null || LC_ALL=C apt-get -s upgrade 2>/dev/null", 25)
+					rePair := regexp.MustCompile(`\(([^\s)]+)\s+([^\s)]+)`)
+					reBrack := regexp.MustCompile(`\[([^\]]+)\]`)
+					for _, line := range strings.Split(sim, "\n") {
+						if strings.HasPrefix(line, "Inst ") {
+							parts := strings.Fields(line)
+							if len(parts) >= 3 {
+								pkg := parts[1]
+								if m := rePair.FindStringSubmatch(line); m != nil {
+									aptUp[pkg] = m[1] + " -> " + m[2]
+								} else if vm := reBrack.FindStringSubmatch(line); vm != nil {
+									aptUp[pkg] = vm[1]
+								} else {
+									aptUp[pkg] = "update"
+								}
+							}
+						}
+					}
+				}
+
+				var allItems []pkgItem
+
+				if hasBin("dpkg-query") {
+					dq, _ := execShell("dpkg-query -W -f=\x27${Package}\t${Version}\t${Section}\n\x27 2>/dev/null", 15)
+					for _, line := range strings.Split(dq, "\n") {
+						if strings.TrimSpace(line) == "" {
+							continue
+						}
+						cols := strings.Split(line, "\t")
+						if len(cols) >= 2 {
+							name := strings.TrimSpace(cols[0])
+							ver := strings.TrimSpace(cols[1])
+							sec := ""
+							if len(cols) >= 3 {
+								sec = strings.TrimSpace(cols[2])
+							}
+							isLib := strings.HasPrefix(name, "lib") || strings.Contains(sec, "libs") || strings.Contains(sec, "devel")
+							kind := "APP"
+							if isLib {
+								kind = "LIB"
+							}
+							allItems = append(allItems, pkgItem{
+								src:  "APT",
+								kind: kind,
+								name: name,
+								ver:  ver,
+								upd:  aptUp[name],
+							})
+						}
+					}
+				}
+
+				snapUp := map[string]string{}
+				if hasBin("snap") {
+					sRef, _ := execShell("LC_ALL=C snap refresh --list 2>/dev/null || true", 20)
+					refLines := strings.Split(sRef, "\n")
+					if len(refLines) > 1 {
+						for _, line := range refLines[1:] {
+							cols := strings.Fields(line)
+							if len(cols) >= 2 {
+								snapUp[cols[0]] = "-> " + cols[1]
+							}
+						}
+					}
+					sList, _ := execShell("LC_ALL=C snap list 2>/dev/null || true", 15)
+					listLines := strings.Split(sList, "\n")
+					if len(listLines) > 1 {
+						libKeys := []string{"mesa", "ffmpeg", "gtk", "qt", "core", "gnome-", "kde-", "kf5", "kf6"}
+						for _, line := range listLines[1:] {
+							cols := strings.Fields(line)
+							if len(cols) >= 2 {
+								name, ver := cols[0], cols[1]
+								low := strings.ToLower(name)
+								isLib := false
+								for _, k := range libKeys {
+									if strings.Contains(low, k) {
+										isLib = true
+										break
+									}
+								}
+								kind := "APP"
+								if isLib {
+									kind = "LIB"
+								}
+								allItems = append(allItems, pkgItem{
+									src:  "SNAP",
+									kind: kind,
+									name: name,
+									ver:  ver,
+									upd:  snapUp[name],
+								})
+							}
+						}
+					}
+				}
+
+				fpUp := map[string]string{}
+				if hasBin("flatpak") {
+					fRef, _ := execShell("LC_ALL=C flatpak remote-ls --updates --columns=application,version 2>/dev/null || true", 20)
+					for _, line := range strings.Split(fRef, "\n") {
+						cols := strings.Split(line, "\t")
+						if len(cols) > 0 && strings.TrimSpace(cols[0]) != "" {
+							appID := strings.TrimSpace(cols[0])
+							nver := "update"
+							if len(cols) > 1 && strings.TrimSpace(cols[1]) != "" {
+								nver = strings.TrimSpace(cols[1])
+							}
+							fpUp[appID] = "-> " + nver
+						}
+					}
+					fList, _ := execShell("LC_ALL=C flatpak list --columns=name,application,version 2>/dev/null || true", 15)
+					libKeys := []string{"platform", "sdk", "mesa", "ffmpeg", "codec", "gl", "vulkan", "freedesktop", "gnome", "kde"}
+					for _, line := range strings.Split(fList, "\n") {
+						if strings.TrimSpace(line) == "" {
+							continue
+						}
+						cols := strings.Split(line, "\t")
+						if len(cols) >= 2 {
+							name := strings.TrimSpace(cols[0])
+							appID := strings.TrimSpace(cols[1])
+							ver := "-"
+							if len(cols) >= 3 && strings.TrimSpace(cols[2]) != "" {
+								ver = strings.TrimSpace(cols[2])
+							}
+							lowID := strings.ToLower(appID)
+							isLib := false
+							for _, k := range libKeys {
+								if strings.Contains(lowID, k) {
+									isLib = true
+									break
+								}
+							}
+							kind := "APP"
+							if isLib {
+								kind = "LIB"
+							}
+							upd := fpUp[appID]
+							if upd == "" {
+								upd = fpUp[name]
+							}
+							disp := name
+							if appID != "" && appID != name {
+								disp = name + " (" + appID + ")"
+							}
+							allItems = append(allItems, pkgItem{
+								src:  "FLATPAK",
+								kind: kind,
+								name: disp,
+								ver:  ver,
+								upd:  upd,
+							})
+						}
+					}
+				}
+
+				totAptUpd := len(aptUp)
+				totSnapUpd := len(snapUp)
+				totFpUpd := len(fpUp)
+				totUpd := totAptUpd + totSnapUpd + totFpUpd
+				libUpd := 0
+				appUpd := 0
+				for _, it := range allItems {
+					if it.upd != "" {
+						if it.kind == "LIB" {
+							libUpd++
+						} else {
+							appUpd++
+						}
+					}
+				}
+
+				sort.SliceStable(allItems, func(i, j int) bool {
+					iHas := allItems[i].upd != ""
+					jHas := allItems[j].upd != ""
+					if iHas != jHas {
+						return iHas
+					}
+					ni := strings.ToLower(allItems[i].name)
+					nj := strings.ToLower(allItems[j].name)
+					if ni != nj {
+						return ni < nj
+					}
+					return allItems[i].src < allItems[j].src
+				})
+
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "PODSUMOWANIE: Aktualizacje razem=%d (APT=%d, SNAP=%d, FLATPAK=%d) | Zainstalowane razem=%d (APP/LIB aktualizacje: APP=%d, LIB=%d)\n",
+					totUpd, totAptUpd, totSnapUpd, totFpUpd, len(allItems), appUpd, libUpd)
+				fmt.Fprintf(&sb, "%-7s | %-3s | %-36s | %-20s | %s\n", "ZRODLO", "TYP", "PAKIET", "WERSJA", "AKTUALIZACJA")
+				sb.WriteString(strings.Repeat("-", 92) + "\n")
+				for _, it := range allItems {
+					updTxt := it.upd
+					if updTxt == "" {
+						updTxt = "-"
+					}
+					fmt.Fprintf(&sb, "%-7s | %-3s | %-36s | %-20s | %s\n", it.src, it.kind, it.name, it.ver, updTxt)
+				}
+				return sb.String(), nil
 			},
 		},
 		{
@@ -1710,15 +1812,12 @@ for src_t, k, n, v, u in all_items:
 			},
 		},
 		{
-			id: "clamav_freshclam", title: "Aktualizuj bazy ClamAV", description: "pkexec freshclam", danger: true,
-			run: func(_ *model) (string, error) {
-				return execShell("pkexec freshclam", 60)
-			},
-		},
-		{
-			id: "clamav_report", title: "Ostatni raport ClamAV", description: "Ostatnie wpisy z /var/log/clamav",
-			run: func(_ *model) (string, error) {
-				return execShell("tail -n 30 /var/log/clamav/*.log 2>/dev/null || echo 'Brak logów ClamAV'", 5)
+			id: "open_clamav_menu", title: "ClamAV ▸", description: "Podmenu: harmonogram, diagnostyka, logi, freshclam i skan /home/internet",
+			run: func(m *model) (string, error) {
+				m.clamMenuOpen = true
+				m.clamMenuIdx = 0
+				m.promptMsg = "ClamAV: [↑/↓] wybierz akcję, [Enter] uruchom, [Esc] zamknij"
+				return "Otwarto podmenu ClamAV.", nil
 			},
 		},
 		{
@@ -1750,9 +1849,211 @@ for src_t, k, n, v, u in all_items:
 		},
 	}
 
+	activeWiFiTarget := func() (string, error) {
+		return nmActiveWiFiProfileName()
+	}
+
+	var wifiActions = []actionDef{
+		{
+			id: "wifi_params", title: "Parametry połączenia Wi-Fi", description: "Interfejs, profil NM, zabezpieczenia, pasmo (2,4/5 GHz) i link iw",
+			run: func(_ *model) (string, error) {
+				return inspectActiveWiFiParams()
+			},
+		},
+		{
+			id: "wifi_radio_on", title: "Radio Wi-Fi: włącz", description: "nmcli radio wifi on",
+			run: func(_ *model) (string, error) {
+				return nmSetWiFiRadio(true)
+			},
+		},
+		{
+			id: "wifi_radio_off", title: "Radio Wi-Fi: wyłącz", description: "nmcli radio wifi off", danger: true,
+			run: func(_ *model) (string, error) {
+				return nmSetWiFiRadio(false)
+			},
+		},
+		{
+			id: "wifi_radio_restart", title: "Radio Wi-Fi: restart", description: "Wyłącza i ponownie włącza radio Wi-Fi", danger: true,
+			run: func(_ *model) (string, error) {
+				return nmRestartWiFi()
+			},
+		},
+		{
+			id: "wifi_powersave_status", title: "Power Save: diagnostyka", description: "Konfiguracja NM, profile Wi-Fi oraz bieżący stan iw",
+			run: func(_ *model) (string, error) {
+				return nmInspectWiFiPowerSave()
+			},
+		},
+		{
+			id: "wifi_powersave_on", title: "Power Save: włącz (3)", description: "Ustawia wifi.powersave=3, restartuje NM i włącza power_save w iw", danger: true,
+			run: func(_ *model) (string, error) {
+				return nmSetWiFiPowerSave(true)
+			},
+		},
+		{
+			id: "wifi_powersave_off", title: "Power Save: wyłącz (2)", description: "Ustawia wifi.powersave=2, restartuje NM i wyłącza power_save w iw", danger: true,
+			run: func(_ *model) (string, error) {
+				return nmSetWiFiPowerSave(false)
+			},
+		},
+		{
+			id: "wifi_sec_wpa3", title: "Zabezpieczenia: przełącz na WPA3 (sae)", description: "Ustawia 802-11-wireless-security.key-mgmt=sae dla aktywnego profilu", danger: true,
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiSecurityMode(p, true)
+			},
+		},
+		{
+			id: "wifi_sec_wpa2", title: "Zabezpieczenia: przełącz na WPA2 (wpa-psk)", description: "Ustawia 802-11-wireless-security.key-mgmt=wpa-psk dla aktywnego profilu", danger: true,
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiSecurityMode(p, false)
+			},
+		},
+		{
+			id: "wifi_band_5", title: "Pasmo: wymuś 5 GHz (a)", description: "802-11-wireless.band = a dla aktywnego profilu Wi-Fi",
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiBand(p, "a")
+			},
+		},
+		{
+			id: "wifi_band_24", title: "Pasmo: wymuś 2,4 GHz (bg)", description: "802-11-wireless.band = bg dla aktywnego profilu Wi-Fi",
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiBand(p, "bg")
+			},
+		},
+		{
+			id: "wifi_band_auto", title: "Pasmo: Auto", description: "Czyści 802-11-wireless.band (wybór automatyczny)",
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiBand(p, "")
+			},
+		},
+		{
+			id: "wifi_prio_prompt", title: "Priorytet autoconnect (liczba)...", description: "connection.autoconnect-priority (np. 10 = wyższy, 0 = domyślny)",
+			run: func(m *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				m.nmInputKind = nmInputWiFiPriority
+				m.nmInputBuf = "10"
+				m.nmTargetName = p
+				m.promptMsg = "Priorytet autoconnect dla " + p + " (Enter = zapisz, Esc = anuluj)"
+				return "Wpisz priorytet w dolnym pasku.", nil
+			},
+		},
+		{
+			id: "wifi_mac_perm", title: "MAC: permanent (stały sprzętowy)", description: "802-11-wireless.cloned-mac-address = permanent",
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiClonedMAC(p, "permanent")
+			},
+		},
+		{
+			id: "wifi_mac_random", title: "MAC: random (losowy przy każdym poł.)", description: "802-11-wireless.cloned-mac-address = random",
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiClonedMAC(p, "random")
+			},
+		},
+		{
+			id: "wifi_mac_stable", title: "MAC: stable (stały per sieć)", description: "802-11-wireless.cloned-mac-address = stable",
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiClonedMAC(p, "stable")
+			},
+		},
+		{
+			id: "wifi_metered_yes", title: "Limitowanie (metered): yes", description: "Oznacza sieć jako limitowaną (np. hotspot)",
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiMetered(p, "yes")
+			},
+		},
+		{
+			id: "wifi_metered_no", title: "Limitowanie (metered): no", description: "Oznacza sieć jako nielimitowaną",
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiMetered(p, "no")
+			},
+		},
+		{
+			id: "wifi_metered_unknown", title: "Limitowanie (metered): unknown", description: "Ustawia connection.metered = unknown",
+			run: func(_ *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				return nmSetWiFiMetered(p, "unknown")
+			},
+		},
+		{
+			id: "wifi_bssid_prompt", title: "Przypięcie do BSSID (AP)...", description: "802-11-wireless.bssid (puste = usuń przypięcie)",
+			run: func(m *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				m.nmInputKind = nmInputWiFiBSSID
+				m.nmInputBuf = ""
+				m.nmTargetName = p
+				m.promptMsg = "BSSID dla " + p + " (np. AA:BB:CC:DD:EE:FF, Enter = usuń): "
+				return "Wpisz BSSID w dolnym pasku.", nil
+			},
+		},
+		{
+			id: "wifi_dns_prompt", title: "Ręczny DNS per profil...", description: "ipv4.dns + ipv4.ignore-auto-dns=yes (puste = Auto)",
+			run: func(m *model) (string, error) {
+				p, err := activeWiFiTarget()
+				if err != nil {
+					return "", err
+				}
+				m.nmInputKind = nmInputWiFiDNS
+				m.nmInputBuf = ""
+				m.nmTargetName = p
+				m.promptMsg = "DNS dla " + p + " (np. 1.1.1.1 1.0.0.1, Enter = Auto): "
+				return "Wpisz DNS w dolnym pasku.", nil
+			},
+		},
+	}
+
 	return []menuCategory{
 		{id: "system", label: "System", actions: sysActions},
 		{id: "net", label: "Sieć", actions: netActions},
+		{id: "wifi", label: "Wi-Fi", actions: wifiActions},
 		{id: "security", label: "Bezpieczeństwo", actions: secActions},
 		{id: "options", label: "Opcje", actions: optActions},
 	}
@@ -2516,6 +2817,33 @@ func (m model) handleNMInputKey(key string) (tea.Model, tea.Cmd) {
 				run: func(_ *model) (string, error) { return nmAddEthernetProfile(eName, eIf, eIP, eGW, eDNS) },
 			}
 			return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
+				case nmInputWiFiPriority:
+			prio, pErr := strconv.Atoi(val)
+			if pErr != nil {
+				m.actionRunning = false
+				m.promptMsg = "Błąd: priorytet musi być liczbą całkowitą (np. 10, 0, -10)"
+				return m, nil
+			}
+			m.promptMsg = "Ustawianie priorytetu Wi-Fi..."
+			act := actionDef{
+				id: "wifi_prio", title: "Wi-Fi priorytet: " + name,
+				run: func(_ *model) (string, error) { return nmSetWiFiAutoconnectPriority(name, prio) },
+			}
+			return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
+		case nmInputWiFiBSSID:
+			m.promptMsg = "Ustawianie BSSID dla Wi-Fi..."
+			act := actionDef{
+				id: "wifi_bssid", title: "Wi-Fi BSSID: " + name,
+				run: func(_ *model) (string, error) { return nmSetWiFiBSSID(name, val) },
+			}
+			return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
+		case nmInputWiFiDNS:
+			m.promptMsg = "Ustawianie DNS dla profilu Wi-Fi..."
+			act := actionDef{
+				id: "wifi_dns", title: "Wi-Fi DNS: " + name,
+				run: func(_ *model) (string, error) { return nmSetWiFiDNS(name, val) },
+			}
+			return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
 		}
 		m.actionRunning = false
 		return m, nil
@@ -2573,6 +2901,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.refreshLiveWidget(now)
 
+	case clamActionDoneMsg:
+		m.actionRunning = false
+		now := time.Now()
+		ts := now.Format("15:04:05")
+		m.lastActionTitle = fmt.Sprintf("[%s] %s", ts, msg.title)
+		m.lastActionOut = msg.output
+		m.rightScroll = 0
+		if msg.err != nil {
+			m.promptMsg = fmt.Sprintf("Błąd: %v", msg.err)
+		} else {
+			m.promptMsg = "Gotowe: " + msg.title
+		}
+		m.refreshLiveWidget(now)
+
 	case tea.KeyMsg:
 		key := msg.String()
 		if key == "ctrl+o" {
@@ -2603,6 +2945,48 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if handled {
 				return m, cmd
 			}
+		}
+
+		if m.clamMenuOpen {
+			items := clamMenuEntries()
+			switch key {
+			case "esc":
+				m.clamMenuOpen = false
+				m.clamMenuIdx = 0
+				m.promptMsg = "Zamknięto podmenu ClamAV"
+			case "up", "k":
+				if m.clamMenuIdx > 0 {
+					m.clamMenuIdx--
+				}
+			case "down", "j":
+				if m.clamMenuIdx < len(items)-1 {
+					m.clamMenuIdx++
+				}
+			case "enter":
+				if m.clamMenuIdx >= 0 && m.clamMenuIdx < len(items) {
+					chosen := items[m.clamMenuIdx]
+					m.clamMenuOpen = false
+					m.clamMenuIdx = 0
+					if chosen.danger {
+						act := actionDef{
+							id:          chosen.id,
+							title:       chosen.title,
+							description: chosen.description,
+							danger:      true,
+							run:         chosen.run,
+						}
+						m.pendingAction = &act
+						m.confirmDanger = true
+						m.promptMsg = "Wymagane potwierdzenie [y/n]: " + chosen.title
+						return m, nil
+					}
+					m.actionRunning = true
+					m.spinnerIdx = 0
+					m.promptMsg = "Wykonywanie: " + chosen.title + "..."
+					return m, tea.Batch(runClamEntryAsync(chosen, m), spinTickCmd())
+				}
+			}
+			return m, nil
 		}
 
 		if m.confirmDanger && m.pendingAction != nil {
@@ -2673,8 +3057,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if len(items) > 0 && m.menuItemIdx < len(items) {
 					chosen := items[m.menuItemIdx]
 					m.menuOpen = false
-					if chosen.id == "open_dns_profiles" || chosen.id == "open_ufw_profiles" || chosen.id == "open_nm_profiles" ||
-						chosen.id == "add_dns_profile" || chosen.id == "add_ufw_profile" || chosen.id == "toggle_blocks" {
+					if chosen.id == "open_dns_profiles" || chosen.id == "open_ufw_profiles" || chosen.id == "open_nm_profiles" || chosen.id == "open_clamav_menu" ||
+						chosen.id == "add_dns_profile" || chosen.id == "add_ufw_profile" || chosen.id == "toggle_blocks" ||
+						chosen.id == "wifi_prio_prompt" || chosen.id == "wifi_bssid_prompt" || chosen.id == "wifi_dns_prompt" {
 						var mMut = m
 						_, _ = chosen.run(&mMut)
 						return mMut, nil
@@ -3239,7 +3624,10 @@ func (m model) View() string {
 	}
 
 	_ = lipgloss.Height(mainBody)
-	if m.formKind == formNone && m.menuOpen {
+	if m.formKind == formNone && m.clamMenuOpen {
+		cp := renderClamSubmenuPopup(m, leftW)
+		mainBody = overlayAt(2, 0, cp, mainBody)
+	} else if m.formKind == formNone && m.menuOpen {
 		dd := renderDropdownMenu(m, leftW)
 		mainBody = overlayAt(2, 0, dd, mainBody)
 	} else if m.formKind == formNone && m.profListKind != profActNone {
