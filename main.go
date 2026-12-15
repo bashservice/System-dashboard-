@@ -193,8 +193,17 @@ type model struct {
 	profListIdx     int
 	profMenuOpen    bool
 	profMenuIdx     int
-	clamMenuOpen    bool
-	clamMenuIdx     int
+	clamMenuOpen          bool
+	clamMenuIdx           int
+	clamFreshclamMenuOpen bool
+	clamFreshclamMenuIdx  int
+	clamInputKind         clamInputKind
+	clamInputBuf          string
+	clamPickerOpen        bool
+	clamPickerIsDir       bool
+	clamPickerDir         string
+	clamPickerIdx         int
+	clamPickerEntries     []clamPickerEntry
 	nmProfilesCache []nmProfile
 	editProfKind    profileActionKind
 	editProfIdx     int
@@ -2817,7 +2826,7 @@ func (m model) handleNMInputKey(key string) (tea.Model, tea.Cmd) {
 				run: func(_ *model) (string, error) { return nmAddEthernetProfile(eName, eIf, eIP, eGW, eDNS) },
 			}
 			return m, tea.Batch(runActionAsync(act, m), spinTickCmd())
-				case nmInputWiFiPriority:
+		case nmInputWiFiPriority:
 			prio, pErr := strconv.Atoi(val)
 			if pErr != nil {
 				m.actionRunning = false
@@ -2936,6 +2945,61 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleNMInputKey(key)
 		}
 
+		if m.clamPickerOpen {
+			return m.handleClamPickerKey(key)
+		}
+
+		if m.clamInputKind != clamInputNone {
+			switch key {
+			case "esc", "ctrl+c":
+				m.clamInputKind = clamInputNone
+				m.clamInputBuf = ""
+				m.promptMsg = "Anulowano freshclam"
+				return m, nil
+			case "backspace":
+				runes := []rune(m.clamInputBuf)
+				if len(runes) > 0 {
+					m.clamInputBuf = string(runes[:len(runes)-1])
+				}
+				return m, nil
+			case "space":
+				m.clamInputBuf += " "
+				return m, nil
+			case "enter":
+				val := strings.TrimSpace(m.clamInputBuf)
+				kind := m.clamInputKind
+				m.clamInputKind = clamInputNone
+				m.clamInputBuf = ""
+				if val == "" {
+					m.promptMsg = "Błąd: ścieżka nie może być pusta"
+					return m, nil
+				}
+				isDir := (kind == clamInputDir)
+				title := "freshclam [katalog]: " + val
+				if !isDir {
+					title = "freshclam [plik]: " + val
+				}
+				act := actionDef{
+					id:          "clam_fc_custom",
+					title:       title,
+					description: val,
+					danger:      true,
+					run: func(_ *model) (string, error) {
+						return clamRunFreshclamTarget(val, isDir)
+					},
+				}
+				m.pendingAction = &act
+				m.confirmDanger = true
+				m.promptMsg = "Potwierdź freshclam [y/n]: " + title
+				return m, nil
+			default:
+				if len([]rune(key)) == 1 {
+					m.clamInputBuf += key
+				}
+				return m, nil
+			}
+		}
+
 		if m.handleFormKey(key) {
 			return m, nil
 		}
@@ -2948,6 +3012,60 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		if m.clamMenuOpen {
+			if m.clamFreshclamMenuOpen {
+				subItems := clamTargetSubmenuEntries()
+				switch key {
+				case "esc":
+					m.clamFreshclamMenuOpen = false
+					m.clamFreshclamMenuIdx = 0
+					m.promptMsg = "ClamAV: [↑/↓] wybierz akcję, [Enter] uruchom, [Esc] zamknij"
+				case "up", "k":
+					if m.clamFreshclamMenuIdx > 0 {
+						m.clamFreshclamMenuIdx--
+					}
+				case "down", "j":
+					if m.clamFreshclamMenuIdx < len(subItems)-1 {
+						m.clamFreshclamMenuIdx++
+					}
+				case "enter":
+					if m.clamFreshclamMenuIdx >= 0 && m.clamFreshclamMenuIdx < len(subItems) {
+						chosen := subItems[m.clamFreshclamMenuIdx]
+						m.clamFreshclamMenuOpen = false
+						m.clamFreshclamMenuIdx = 0
+						if chosen.id == "clam_fc_pick_dir" || chosen.id == "clam_fc_pick_file" {
+							m.clamMenuOpen = false
+							m.clamMenuIdx = 0
+							m.clamFreshclamMenuOpen = false
+							m.clamFreshclamMenuIdx = 0
+							isDir := (chosen.id == "clam_fc_pick_dir")
+							var mMut = m
+							mMut.openClamPicker(isDir, "")
+							return mMut, nil
+						}
+						m.clamMenuOpen = false
+						m.clamMenuIdx = 0
+						if chosen.danger {
+							act := actionDef{
+								id:          chosen.id,
+								title:       chosen.title,
+								description: chosen.description,
+								danger:      true,
+								run:         chosen.run,
+							}
+							m.pendingAction = &act
+							m.confirmDanger = true
+							m.promptMsg = "Wymagane potwierdzenie [y/n]: " + chosen.title
+							return m, nil
+						}
+						m.actionRunning = true
+						m.spinnerIdx = 0
+						m.promptMsg = "Wykonywanie: " + chosen.title + "..."
+						return m, tea.Batch(runClamEntryAsync(chosen, m), spinTickCmd())
+					}
+				}
+				return m, nil
+			}
+
 			items := clamMenuEntries()
 			switch key {
 			case "esc":
@@ -2965,6 +3083,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "enter":
 				if m.clamMenuIdx >= 0 && m.clamMenuIdx < len(items) {
 					chosen := items[m.clamMenuIdx]
+					if chosen.id == "clam_freshclam_sub" {
+						var mMut = m
+						_, _ = chosen.run(&mMut)
+						return mMut, nil
+					}
 					m.clamMenuOpen = false
 					m.clamMenuIdx = 0
 					if chosen.danger {
@@ -3624,7 +3747,10 @@ func (m model) View() string {
 	}
 
 	_ = lipgloss.Height(mainBody)
-	if m.formKind == formNone && m.clamMenuOpen {
+	if m.formKind == formNone && m.clamPickerOpen {
+		fp := renderClamPickerPopup(m, leftW, paneBoxH)
+		mainBody = overlayAt(2, 0, fp, mainBody)
+	} else if m.formKind == formNone && m.clamMenuOpen {
 		cp := renderClamSubmenuPopup(m, leftW)
 		mainBody = overlayAt(2, 0, cp, mainBody)
 	} else if m.formKind == formNone && m.menuOpen {
@@ -3650,6 +3776,8 @@ func (m model) View() string {
 	promptDisplay := m.promptMsg
 	if m.nmInputKind != nmInputNone {
 		promptDisplay = m.promptMsg + " [" + m.nmInputBuf + "]"
+	} else if m.clamInputKind != clamInputNone {
+		promptDisplay = m.promptMsg + " [" + m.clamInputBuf + "]"
 	}
 	terminalBar := lipgloss.NewStyle().
 		Background(lipgloss.Color("0")).

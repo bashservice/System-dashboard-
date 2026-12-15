@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -27,7 +29,70 @@ type clamActionDoneMsg struct {
 	err    error
 }
 
+type clamInputKind string
+
+const (
+	clamInputNone clamInputKind = ""
+	clamInputDir  clamInputKind = "dir"
+	clamInputFile clamInputKind = "file"
+)
+
+func clamDefaultProfileDBDir() string {
+	const internetDB = "/home/internet/.clamtk/db"
+	if info, err := os.Stat(internetDB); err == nil && info.IsDir() {
+		return internetDB
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".clamtk", "db")
+	}
+	return internetDB
+}
+
+func clamFreshclamSubmenuEntries() []clamMenuEntry {
+	return clamTargetSubmenuEntries()
+}
+
+func clamTargetSubmenuEntries() []clamMenuEntry {
+	defDB := clamDefaultProfileDBDir()
+	return []clamMenuEntry{
+		{
+			id:          "clam_scan_home_internet",
+			title:       "Domyślnie: /home/internet (baza + skan)",
+			description: "Aktualizuje ~/.clamtk/db i skanuje /home/internet z zapisem logu",
+			danger:      true,
+			run: func(_ *model) (string, error) {
+				return clamRunHomeInternetScan()
+			},
+		},
+		{
+			id:          "clam_fc_pick_dir",
+			title:       "Katalog (wybierz ścieżkę)",
+			description: "Wpisz ścieżkę katalogu dla freshclam --datadir lub skanu clamscan -r",
+			danger:      true,
+			run: func(m *model) (string, error) {
+				m.clamInputKind = clamInputDir
+				m.clamInputBuf = defDB
+				m.promptMsg = "ClamAV [KATALOG]: wpisz ścieżkę i naciśnij [Enter] ([Esc] anuluj)"
+				return "Wpisz ścieżkę katalogu w dolnym pasku.", nil
+			},
+		},
+		{
+			id:          "clam_fc_pick_file",
+			title:       "Jeden plik (wybierz ścieżkę)",
+			description: "Wpisz ścieżkę pliku (.cvd/.cld dla freshclam lub plik do clamscan)",
+			danger:      true,
+			run: func(m *model) (string, error) {
+				m.clamInputKind = clamInputFile
+				m.clamInputBuf = filepath.Join(defDB, "main.cvd")
+				m.promptMsg = "ClamAV [JEDEN PLIK]: wpisz ścieżkę pliku i naciśnij [Enter] ([Esc] anuluj)"
+				return "Wpisz ścieżkę pliku w dolnym pasku.", nil
+			},
+		},
+	}
+}
+
 func clamMenuEntries() []clamMenuEntry {
+	defDB := clamDefaultProfileDBDir()
 	return []clamMenuEntry{
 		{
 			id:          "clam_diag",
@@ -35,6 +100,14 @@ func clamMenuEntries() []clamMenuEntry {
 			description: "Sprawdza clamscan, freshclam, użytkownika clamav, logi i usługę",
 			run: func(_ *model) (string, error) {
 				return clamInspectSetup()
+			},
+		},
+		{
+			id:          "clam_scan_logs_report",
+			title:       "Raport skanowań z logów",
+			description: "Podsumowanie wykonanych skanów, celów, plików i wykryć z logów ClamAV/ClamTk",
+			run: func(_ *model) (string, error) {
+				return clamScanLogsReport()
 			},
 		},
 		{
@@ -94,12 +167,14 @@ func clamMenuEntries() []clamMenuEntry {
 			},
 		},
 		{
-			id:          "clam_scan_home_internet",
-			title:       "Skan /home/internet (baza + clamscan)",
-			description: "Aktualizuje ~/.clamtk/db i skanuje /home/internet z zapisem logu",
-			danger:      true,
-			run: func(_ *model) (string, error) {
-				return clamRunHomeInternetScan()
+			id:          "clam_freshclam_sub",
+			title:       "Skan / katalog / plik ▸",
+			description: "Domyślnie /home/internet (baza: " + defDB + "); wybór: katalog lub jeden plik",
+			run: func(m *model) (string, error) {
+				m.clamFreshclamMenuOpen = true
+				m.clamFreshclamMenuIdx = 0
+				m.promptMsg = "Skan / cel: [↑/↓] wybierz (/home/internet / katalog / jeden plik), [Enter] uruchom, [Esc] wstecz"
+				return "Otwarto podmenu skanu i celów.", nil
 			},
 		},
 		{
@@ -124,6 +199,207 @@ func runClamEntryAsync(entry clamMenuEntry, mCopy model) tea.Cmd {
 	}
 }
 
+func clamRunFreshclamProfileDir() (string, error) {
+	if !hasBin("freshclam") {
+		return "", fmt.Errorf("nie znaleziono polecenia freshclam")
+	}
+	dbDir := clamDefaultProfileDBDir()
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		return "", fmt.Errorf("nie można utworzyć katalogu profilowego %s: %w", dbDir, err)
+	}
+	logPath := filepath.Join(dbDir, "freshclam.log")
+	cmd := fmt.Sprintf("/usr/bin/freshclam --datadir=%s --log=%s", clamShellQuote(dbDir), clamShellQuote(logPath))
+	out, err := execShell(cmd, 120)
+	if out == "" {
+		out = fmt.Sprintf("Katalog profilowy: %s\nLog: %s", dbDir, logPath)
+	} else {
+		out = fmt.Sprintf("Katalog profilowy: %s\nLog: %s\n\n%s", dbDir, logPath, out)
+	}
+	return out, err
+}
+
+func clamScanTarget(targetPath string, isDir bool) (string, error) {
+	if !hasBin("clamscan") {
+		return "", fmt.Errorf("nie znaleziono polecenia clamscan")
+	}
+	trimmed := strings.TrimSpace(targetPath)
+	if trimmed == "" {
+		return "", fmt.Errorf("nie podano ścieżki")
+	}
+	if _, err := os.Stat(trimmed); err != nil {
+		return "", fmt.Errorf("ścieżka nie istnieje (%s): %w", trimmed, err)
+	}
+
+	dbDir := clamDefaultProfileDBDir()
+	var args []string
+	args = append(args, "/usr/bin/clamscan")
+	if info, err := os.Stat(dbDir); err == nil && info.IsDir() {
+		args = append(args, "--database="+clamShellQuote(dbDir))
+	}
+	args = append(args, "-i", "--detect-pua")
+	if isDir {
+		args = append(args, "-r")
+	}
+	args = append(args, clamShellQuote(trimmed))
+
+	cmd := strings.Join(args, " ")
+	out, err := execShell(cmd, 300)
+	modeLbl := "jeden plik"
+	if isDir {
+		modeLbl = "katalog (-r)"
+	}
+	header := fmt.Sprintf("Tryb skanowania: %s\nCel: %s\nBaza sygnatur: %s", modeLbl, trimmed, dbDir)
+	if strings.TrimSpace(out) == "" {
+		return header, err
+	}
+	return header + "\n\n" + out, err
+}
+
+func clamRunFreshclamTarget(targetPath string, isDir bool) (string, error) {
+	return clamScanTarget(targetPath, isDir)
+}
+
+type scanLogSummary struct {
+	logPath       string
+	modTime       time.Time
+	scannedTarget string
+	scannedFiles  string
+	infectedFiles string
+	summaryLines  []string
+	scannedItems  []string
+}
+
+func parseScanLogFile(path string) (scanLogSummary, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return scanLogSummary{}, false
+	}
+	data, rErr := os.ReadFile(path)
+	if rErr != nil {
+		return scanLogSummary{}, false
+	}
+	text := string(data)
+	if !strings.Contains(text, "SCAN SUMMARY") &&
+		!strings.Contains(text, "Scanned files:") &&
+		!strings.Contains(text, "Infected files:") &&
+		!strings.Contains(text, "Scanning ") {
+		return scanLogSummary{}, false
+	}
+
+	sum := scanLogSummary{
+		logPath: path,
+		modTime: info.ModTime(),
+	}
+
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	for _, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if tr == "" {
+			continue
+		}
+		if strings.Contains(tr, "Scanning ") {
+			idx := strings.Index(tr, "Scanning ")
+			target := strings.TrimSpace(tr[idx+len("Scanning "):])
+			if target != "" {
+				if sum.scannedTarget == "" {
+					sum.scannedTarget = target
+				}
+				if len(sum.scannedItems) < 12 {
+					sum.scannedItems = append(sum.scannedItems, target)
+				}
+			}
+		}
+		if strings.HasPrefix(tr, "Scanned files:") {
+			sum.scannedFiles = strings.TrimSpace(strings.TrimPrefix(tr, "Scanned files:"))
+			sum.summaryLines = append(sum.summaryLines, tr)
+		} else if strings.HasPrefix(tr, "Infected files:") {
+			sum.infectedFiles = strings.TrimSpace(strings.TrimPrefix(tr, "Infected files:"))
+			sum.summaryLines = append(sum.summaryLines, tr)
+		} else if strings.HasPrefix(tr, "Data scanned:") ||
+			strings.HasPrefix(tr, "Data read:") ||
+			strings.HasPrefix(tr, "Time:") ||
+			strings.HasPrefix(tr, "Start Date:") ||
+			strings.HasPrefix(tr, "End Date:") ||
+			strings.HasPrefix(tr, "Engine version:") {
+			sum.summaryLines = append(sum.summaryLines, tr)
+		}
+	}
+	return sum, true
+}
+
+func clamScanLogsReport() (string, error) {
+	var patterns []string
+	patterns = append(patterns, "/var/log/clamav/*.log")
+	patterns = append(patterns, "/home/internet/.clamtk/history/*.log")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		patterns = append(patterns, filepath.Join(home, ".clamtk", "history", "*.log"))
+	}
+
+	seen := map[string]bool{}
+	var logs []scanLogSummary
+	for _, pat := range patterns {
+		matches, _ := filepath.Glob(pat)
+		for _, mPath := range matches {
+			if seen[mPath] {
+				continue
+			}
+			seen[mPath] = true
+			if parsed, ok := parseScanLogFile(mPath); ok {
+				logs = append(logs, parsed)
+			}
+		}
+	}
+
+	sort.Slice(logs, func(i, j int) bool {
+		return logs[i].modTime.After(logs[j].modTime)
+	})
+
+	var sb strings.Builder
+	sb.WriteString("=== RAPORT SKANOWAŃ Z LOGÓW ===\n")
+	if len(logs) == 0 {
+		sb.WriteString("Nie znaleziono wpisów skanowań w logach (/var/log/clamav/*.log, ~/.clamtk/history/*.log).\n")
+	} else {
+		fmt.Fprintf(&sb, "Znaleziono logów skanowań: %d\n\n", len(logs))
+		for idx, it := range logs {
+			if idx >= 15 {
+				fmt.Fprintf(&sb, "... oraz %d starszych logów.\n", len(logs)-15)
+				break
+			}
+			fmt.Fprintf(&sb, "[%d] Plik logu: %s\n", idx+1, it.logPath)
+			fmt.Fprintf(&sb, "    Data modyfikacji: %s\n", it.modTime.Format("2006-01-02 15:04:05"))
+			if it.scannedTarget != "" {
+				fmt.Fprintf(&sb, "    Skanowany cel: %s\n", it.scannedTarget)
+			}
+			if len(it.scannedItems) > 0 {
+				fmt.Fprintf(&sb, "    Skanowane pozycje (%d): %s\n", len(it.scannedItems), strings.Join(it.scannedItems, ", "))
+			}
+			if it.scannedFiles != "" {
+				fmt.Fprintf(&sb, "    Zeskanowane pliki: %s\n", it.scannedFiles)
+			}
+			if it.infectedFiles != "" {
+				fmt.Fprintf(&sb, "    Zainfekowane: %s\n", it.infectedFiles)
+			}
+			for _, sl := range it.summaryLines {
+				if strings.HasPrefix(sl, "Scanned files:") || strings.HasPrefix(sl, "Infected files:") {
+					continue
+				}
+				fmt.Fprintf(&sb, "    %s\n", sl)
+			}
+			sb.WriteString("\n")
+		}
+	}
+
+	if hasBin("journalctl") {
+		jOut, jErr := execShell("journalctl -u '*clam*' -n 20 --no-pager 2>/dev/null || true", 5)
+		if jErr == nil && strings.TrimSpace(jOut) != "" && !strings.Contains(jOut, "-- No entries --") {
+			sb.WriteString("=== Ostatnie wpisy journalctl (*clam*) ===\n")
+			sb.WriteString(jOut + "\n")
+		}
+	}
+
+	return strings.TrimSpace(sb.String()), nil
+}
+
 func clamInspectSetup() (string, error) {
 	var sb strings.Builder
 	sb.WriteString("=== Narzędzia ClamAV ===\n")
@@ -141,6 +417,9 @@ func clamInspectSetup() (string, error) {
 		sb.WriteString("  UWAGA: użytkownik clamav nie istnieje\n")
 	}
 
+	sb.WriteString("\n=== Katalog profilowy bazy ===\n")
+	fmt.Fprintf(&sb, "  Domyślny katalog profilowy: %s\n", clamDefaultProfileDBDir())
+
 	sb.WriteString("\n=== Katalog i plik logu freshclam ===\n")
 	logDir := "/var/log/clamav"
 	logFile := filepath.Join(logDir, "freshclam.log")
@@ -150,7 +429,7 @@ func clamInspectSetup() (string, error) {
 		sb.WriteString("  BRAK: katalog /var/log/clamav\n")
 	}
 	if _, err := os.Stat(logFile); err == nil {
-		owner, _ := execShell(fmt.Sprintf("stat -c '%%U:%%G (%%a)' %s 2>/dev/null", shellQuote(logFile)), 3)
+		owner, _ := execShell(fmt.Sprintf("stat -c '%%U:%%G (%%a)' %s 2>/dev/null", clamShellQuote(logFile)), 3)
 		fmt.Fprintf(&sb, "  OK: %s — %s\n", logFile, owner)
 	} else {
 		sb.WriteString("  BRAK: /var/log/clamav/freshclam.log\n")
@@ -183,7 +462,7 @@ func clamFixLogAndRunFreshclam() (string, error) {
 		"chown clamav:clamav /var/log/clamav /var/log/clamav/freshclam.log && " +
 		"chmod 755 /var/log/clamav && chmod 640 /var/log/clamav/freshclam.log && " +
 		"freshclam"
-	return execShell("pkexec sh -c "+shellQuote(script), 120)
+	return execShell("pkexec sh -c "+clamShellQuote(script), 120)
 }
 
 func clamInspectSchedule() (string, error) {
@@ -236,9 +515,9 @@ func clamSetupDailyHomeScan(hour, minute string) (string, error) {
 			"chmod 755 /var/log/clamav && chmod 640 /var/log/clamav/home-scan.log && "+
 			"systemctl daemon-reload && systemctl enable --now clamav-home-scan.timer && "+
 			"systemctl list-timers clamav-home-scan.timer --no-pager",
-		shellQuote(serviceBody), shellQuote(timerBody),
+		clamShellQuote(serviceBody), clamShellQuote(timerBody),
 	)
-	out, err := execShell("pkexec sh -c "+shellQuote(cmdStr), 30)
+	out, err := execShell("pkexec sh -c "+clamShellQuote(cmdStr), 30)
 	if err != nil {
 		return out, err
 	}
@@ -334,7 +613,7 @@ func clamRunHomeInternetScan() (string, error) {
 	} else if hasBin("freshclam") {
 		logNote("Sprawdzam aktualizacje sygnatur dla /home/internet/.clamtk/db...")
 		fcOut, fcErr := execShell(fmt.Sprintf("/usr/bin/freshclam --datadir=%s --log=%s",
-			shellQuote(dbDir), shellQuote(filepath.Join(dbDir, "freshclam.log"))), 90)
+			clamShellQuote(dbDir), clamShellQuote(filepath.Join(dbDir, "freshclam.log"))), 90)
 		if fcErr != nil {
 			logNote("freshclam zgłosił uwagę/błąd; użyję dostępnej bazy.")
 		}
@@ -376,7 +655,7 @@ func clamRunHomeInternetScan() (string, error) {
 			"--exclude-dir=Mail "+
 			"--exclude-dir=kmail "+
 			"--database=%s -i --detect-pua -r %s --log=%s",
-		shellQuote(dbDir), shellQuote(homeDir), shellQuote(scanLog),
+		clamShellQuote(dbDir), clamShellQuote(homeDir), clamShellQuote(scanLog),
 	)
 	scanOut, scanErr := execShell(scanCmd, 300)
 	if strings.TrimSpace(scanOut) != "" {
@@ -392,14 +671,13 @@ func clamRunHomeInternetScan() (string, error) {
 	return strings.TrimSpace(report.String()), scanErr
 }
 
-func renderClamSubmenuPopup(m model, paneW int) string {
-	items := clamMenuEntries()
+func renderClamPopupList(header string, items []clamMenuEntry, selectedIdx int, paneW int) string {
 	boxW := paneW - 4
 	if boxW < 38 {
 		boxW = 38
 	}
-	if boxW > 66 {
-		boxW = 66
+	if boxW > 68 {
+		boxW = 68
 	}
 
 	var rows []string
@@ -408,7 +686,7 @@ func renderClamSubmenuPopup(m model, paneW int) string {
 		Foreground(lipgloss.Color("0")).
 		Background(lipgloss.Color("6")).
 		Width(boxW).
-		Render(" CLAMAV (PODMENU) "))
+		Render(header))
 
 	for i, it := range items {
 		tag := ""
@@ -422,7 +700,7 @@ func renderClamSubmenuPopup(m model, paneW int) string {
 		} else {
 			txt += strings.Repeat(" ", boxW-len(runes))
 		}
-		if i == m.clamMenuIdx {
+		if i == selectedIdx {
 			rows = append(rows, lipgloss.NewStyle().
 				Bold(true).
 				Foreground(lipgloss.Color("0")).
@@ -437,8 +715,8 @@ func renderClamSubmenuPopup(m model, paneW int) string {
 	}
 
 	desc := ""
-	if m.clamMenuIdx >= 0 && m.clamMenuIdx < len(items) {
-		desc = " " + items[m.clamMenuIdx].description
+	if selectedIdx >= 0 && selectedIdx < len(items) {
+		desc = " " + items[selectedIdx].description
 	}
 	dRunes := []rune(desc)
 	if len(dRunes) > boxW {
@@ -450,6 +728,325 @@ func renderClamSubmenuPopup(m model, paneW int) string {
 		Foreground(lipgloss.Color("3")).
 		Background(lipgloss.Color("0")).
 		Render(desc))
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("6")).
+		Padding(0, 1).
+		Render(strings.Join(rows, "\n"))
+}
+
+func renderClamSubmenuPopup(m model, paneW int) string {
+	if m.clamFreshclamMenuOpen {
+		return renderClamPopupList(" SKAN / KATALOG / PLIK ", clamTargetSubmenuEntries(), m.clamFreshclamMenuIdx, paneW)
+	}
+	return renderClamPopupList(" CLAMAV (PODMENU) ", clamMenuEntries(), m.clamMenuIdx, paneW)
+}
+
+func clamShellQuote(s string) string {
+	return strconv.Quote(s)
+}
+
+
+type clamPickerEntry struct {
+	name     string
+	fullPath string
+	isDir    bool
+	isParent bool
+}
+
+func clamPickerStartDir(startDir string) string {
+	t := strings.TrimSpace(startDir)
+	if t != "" {
+		if info, err := os.Stat(t); err == nil {
+			if info.IsDir() {
+				return t
+			}
+			return filepath.Dir(t)
+		}
+	}
+	const internetHome = "/home/internet"
+	if info, err := os.Stat(internetHome); err == nil && info.IsDir() {
+		return internetHome
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home
+	}
+	return "/"
+}
+
+func loadClamPickerEntries(dir string, dirsOnly bool) ([]clamPickerEntry, string) {
+	cleanDir := filepath.Clean(dir)
+	var list []clamPickerEntry
+
+	parent := filepath.Dir(cleanDir)
+	if parent != cleanDir {
+		list = append(list, clamPickerEntry{
+			name:     "..",
+			fullPath: parent,
+			isDir:    true,
+			isParent: true,
+		})
+	}
+
+	rawEntries, err := os.ReadDir(cleanDir)
+	if err != nil {
+		return list, fmt.Sprintf("Błąd odczytu katalogu: %v", err)
+	}
+
+	var dirs []clamPickerEntry
+	var files []clamPickerEntry
+	for _, e := range rawEntries {
+		name := e.Name()
+		full := filepath.Join(cleanDir, name)
+		isDir := e.IsDir()
+		if !isDir && (e.Type()&os.ModeSymlink != 0) {
+			if st, sErr := os.Stat(full); sErr == nil && st.IsDir() {
+				isDir = true
+			}
+		}
+		if isDir {
+			dirs = append(dirs, clamPickerEntry{
+				name:     name,
+				fullPath: full,
+				isDir:    true,
+			})
+		} else if !dirsOnly {
+			files = append(files, clamPickerEntry{
+				name:     name,
+				fullPath: full,
+				isDir:    false,
+			})
+		}
+	}
+
+	sort.Slice(dirs, func(i, j int) bool {
+		return strings.ToLower(dirs[i].name) < strings.ToLower(dirs[j].name)
+	})
+	sort.Slice(files, func(i, j int) bool {
+		return strings.ToLower(files[i].name) < strings.ToLower(files[j].name)
+	})
+
+	list = append(list, dirs...)
+	list = append(list, files...)
+	return list, ""
+}
+
+func (m *model) openClamPicker(isDir bool, startDir string) {
+	dir := clamPickerStartDir(startDir)
+	entries, errMsg := loadClamPickerEntries(dir, isDir)
+	m.clamPickerOpen = true
+	m.clamPickerIsDir = isDir
+	m.clamPickerDir = dir
+	m.clamPickerEntries = entries
+	m.clamPickerIdx = 0
+	if errMsg != "" {
+		m.promptMsg = errMsg + " ([Esc] anuluj)"
+		return
+	}
+	if isDir {
+		m.promptMsg = "Wybór KATALOGU: [↑/↓] ruch, [Enter] wejdź, [Space/s] skanuj ten katalog, [Esc] anuluj"
+	} else {
+		m.promptMsg = "Wybór PLIKU: [↑/↓] ruch, [Enter] wejdź w katalog / skanuj plik, [Esc] anuluj"
+	}
+}
+
+func (m model) handleClamPickerKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc", "ctrl+c":
+		m.clamPickerOpen = false
+		m.clamPickerEntries = nil
+		m.clamPickerIdx = 0
+		m.promptMsg = "Anulowano wybór ścieżki"
+		return m, nil
+	case "up", "k":
+		if m.clamPickerIdx > 0 {
+			m.clamPickerIdx--
+		}
+		return m, nil
+	case "down", "j":
+		if m.clamPickerIdx < len(m.clamPickerEntries)-1 {
+			m.clamPickerIdx++
+		}
+		return m, nil
+	case " ", "s":
+		if m.clamPickerIsDir {
+			target := m.clamPickerDir
+			if m.clamPickerIdx >= 0 && m.clamPickerIdx < len(m.clamPickerEntries) {
+				sel := m.clamPickerEntries[m.clamPickerIdx]
+				if !sel.isParent && sel.isDir {
+					target = sel.fullPath
+				}
+			}
+			m.clamPickerOpen = false
+			m.clamPickerEntries = nil
+			m.clamPickerIdx = 0
+			act := actionDef{
+				id:          "clam_scan_dir_picked",
+				title:       "Skan katalogu: " + target,
+				description: target,
+				danger:      true,
+				run: func(_ *model) (string, error) {
+					return clamScanTarget(target, true)
+				},
+			}
+			m.pendingAction = &act
+			m.confirmDanger = true
+			m.promptMsg = "Potwierdź skan katalogu [y/n]: " + target
+			return m, nil
+		}
+		return m, nil
+	case "enter":
+		if len(m.clamPickerEntries) == 0 || m.clamPickerIdx < 0 || m.clamPickerIdx >= len(m.clamPickerEntries) {
+			return m, nil
+		}
+		sel := m.clamPickerEntries[m.clamPickerIdx]
+		if sel.isDir {
+			entries, errMsg := loadClamPickerEntries(sel.fullPath, m.clamPickerIsDir)
+			m.clamPickerDir = filepath.Clean(sel.fullPath)
+			m.clamPickerEntries = entries
+			m.clamPickerIdx = 0
+			if errMsg != "" {
+				m.promptMsg = errMsg
+			} else if m.clamPickerIsDir {
+				m.promptMsg = "Katalog: " + m.clamPickerDir + " | [Enter] wejdź, [Space] skanuj katalog, [Esc] anuluj"
+			} else {
+				m.promptMsg = "Katalog: " + m.clamPickerDir + " | [↑/↓] wybierz plik, [Enter] wejdź/skanuj, [Esc] anuluj"
+			}
+			return m, nil
+		}
+
+		target := sel.fullPath
+		m.clamPickerOpen = false
+		m.clamPickerEntries = nil
+		m.clamPickerIdx = 0
+		act := actionDef{
+			id:          "clam_scan_file_picked",
+			title:       "Skan pliku: " + target,
+			description: target,
+			danger:      true,
+			run: func(_ *model) (string, error) {
+				return clamScanTarget(target, false)
+			},
+		}
+		m.pendingAction = &act
+		m.confirmDanger = true
+		m.promptMsg = "Potwierdź skan pliku [y/n]: " + target
+		return m, nil
+	}
+	return m, nil
+}
+
+func renderClamPickerPopup(m model, paneW int, paneBoxH int) string {
+	boxW := paneW - 4
+	if boxW < 42 {
+		boxW = 42
+	}
+	if boxW > 74 {
+		boxW = 74
+	}
+
+	maxRows := paneBoxH - 4
+	if maxRows < 6 {
+		maxRows = 6
+	}
+	if maxRows > 18 {
+		maxRows = 18
+	}
+
+	modeTitle := " WYBÓR PLIKU DO SKANOWANIA "
+	if m.clamPickerIsDir {
+		modeTitle = " WYBÓR KATALOGU DO SKANOWANIA "
+	}
+
+	var rows []string
+	rows = append(rows, lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("0")).
+		Background(lipgloss.Color("6")).
+		Width(boxW).
+		Render(modeTitle))
+
+	dirLine := " " + m.clamPickerDir
+	dRunes := []rune(dirLine)
+	if len(dRunes) > boxW {
+		dirLine = " …" + string(dRunes[len(dRunes)-(boxW-2):])
+	} else {
+		dirLine += strings.Repeat(" ", boxW-len(dRunes))
+	}
+	rows = append(rows, lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("3")).
+		Background(lipgloss.Color("0")).
+		Render(dirLine))
+
+	total := len(m.clamPickerEntries)
+	start := 0
+	if m.clamPickerIdx >= maxRows {
+		start = m.clamPickerIdx - maxRows + 1
+	}
+	if start+maxRows > total {
+		start = total - maxRows
+	}
+	if start < 0 {
+		start = 0
+	}
+	end := start + maxRows
+	if end > total {
+		end = total
+	}
+
+	for i := start; i < end; i++ {
+		it := m.clamPickerEntries[i]
+		prefix := "  "
+		if it.isParent {
+			prefix = " [..] "
+		} else if it.isDir {
+			prefix = " [DIR] "
+		} else {
+			prefix = " [FILE] "
+		}
+		txt := prefix + it.name
+		runes := []rune(txt)
+		if len(runes) > boxW {
+			txt = string(runes[:boxW-1]) + "…"
+		} else {
+			txt += strings.Repeat(" ", boxW-len(runes))
+		}
+		if i == m.clamPickerIdx {
+			rows = append(rows, lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("0")).
+				Background(lipgloss.Color("2")).
+				Render(txt))
+		} else if it.isDir {
+			rows = append(rows, lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("14")).
+				Background(lipgloss.Color("4")).
+				Render(txt))
+		} else {
+			rows = append(rows, lipgloss.NewStyle().
+				Foreground(lipgloss.Color("15")).
+				Background(lipgloss.Color("4")).
+				Render(txt))
+		}
+	}
+
+	helpTxt := " [↑/↓] ruch  [Enter] wejdź/skanuj plik  [Esc] anuluj "
+	if m.clamPickerIsDir {
+		helpTxt = " [↑/↓] ruch  [Enter] wejdź  [Space] skanuj katalog  [Esc] anuluj "
+	}
+	hRunes := []rune(helpTxt)
+	if len(hRunes) > boxW {
+		helpTxt = string(hRunes[:boxW-1]) + "…"
+	} else {
+		helpTxt += strings.Repeat(" ", boxW-len(hRunes))
+	}
+	rows = append(rows, lipgloss.NewStyle().
+		Foreground(lipgloss.Color("3")).
+		Background(lipgloss.Color("0")).
+		Render(helpTxt))
 
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
